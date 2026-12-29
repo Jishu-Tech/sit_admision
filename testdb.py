@@ -1,5 +1,4 @@
-<<<<<<< HEAD
-import oracledb
+git statusimport oracledb
 import config
 
 try:

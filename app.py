@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 from flask import (
     Flask, render_template, request, jsonify,
     send_file, abort, redirect, url_for, session
@@ -3513,7 +3512,7 @@ if __name__ == "__main__":
         port=5000,
         debug=True
     )
-=======
+
 from flask import (
     Flask, render_template, request, jsonify,
     send_file, abort, redirect, url_for, session
@@ -6127,4 +6126,3 @@ if __name__ == "__main__":
         port=5000,
         debug=True
     )
->>>>>>> 6c3af72a33500b2ca46aa827b998825b63d4e3c6
