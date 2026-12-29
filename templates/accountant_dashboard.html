@@ -1,0 +1,508 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Accountant Dashboard</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+            font-family: Arial, sans-serif;
+        }
+
+        body {
+            margin: 0;
+            background: #f4f6f9;
+            color: #333;
+        }
+
+        .header {
+            background: #243b55;
+            color: white;
+            padding: 18px 25px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+
+        .header h2 { margin: 0; }
+
+        .header-right {
+            display: flex;
+            align-items: center;
+            gap: 15px;
+        }
+
+        .header a {
+            color: white;
+            text-decoration: none;
+            background: #d9534f;
+            padding: 9px 15px;
+            border-radius: 5px;
+        }
+
+        .container {
+            width: 95%;
+            max-width: 1400px;
+            margin: 25px auto;
+        }
+
+        .summary {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 18px;
+            margin-bottom: 25px;
+        }
+
+        .summary-card {
+            background: white;
+            padding: 22px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,.07);
+            border-left: 4px solid #243b55;
+        }
+
+        .summary-card h3 {
+            color: #666;
+            font-size: 15px;
+            margin: 0 0 12px;
+        }
+
+        .summary-card h2 {
+            color: #16834a;
+            font-size: 25px;
+            margin: 0;
+        }
+
+        .summary-card.due {
+            border-left-color: #d9534f;
+        }
+
+        .summary-card.due h2 {
+            color: #d9534f;
+        }
+
+        .summary-card.students {
+            border-left-color: #1684b8;
+        }
+
+        .summary-card.students h2 {
+            color: #1684b8;
+        }
+
+        .section {
+            background: white;
+            padding: 20px;
+            margin-bottom: 25px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,.07);
+        }
+
+        .section h3 {
+            margin: 0 0 18px;
+            color: #243b55;
+        }
+
+        .filter-form {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 15px;
+        }
+
+        input {
+            padding: 10px;
+            border: 1px solid #ccc;
+            border-radius: 5px;
+            outline: none;
+        }
+
+        input:focus {
+            border-color: #243b55;
+        }
+
+        button {
+            padding: 10px 18px;
+            background: #243b55;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+        }
+
+        button:hover {
+            background: #365779;
+        }
+
+        .reset {
+            padding: 10px 18px;
+            background: #777;
+            color: white;
+            text-decoration: none;
+            border-radius: 5px;
+        }
+
+        .table-container {
+            overflow-x: auto;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            min-width: 850px;
+        }
+
+        th, td {
+            padding: 12px;
+            border: 1px solid #ddd;
+            text-align: left;
+            white-space: nowrap;
+        }
+
+        th {
+            background: #243b55;
+            color: white;
+        }
+
+        tr:nth-child(even) {
+            background: #f8f9fa;
+        }
+
+        .details-link {
+            color: #1769aa;
+            text-decoration: none;
+            font-weight: bold;
+        }
+
+        .details-link:hover {
+            text-decoration: underline;
+        }
+
+        .empty {
+            text-align: center;
+            padding: 20px;
+            color: #777;
+        }
+
+        .report-total {
+            background: #eaf5ee;
+            color: #16834a;
+            padding: 15px;
+            border-radius: 6px;
+            margin-bottom: 15px;
+            font-weight: bold;
+        }
+
+        .note {
+            color: #777;
+            font-size: 13px;
+            margin-top: 10px;
+        }
+
+        .search-input {
+            width: 300px;
+            max-width: 100%;
+        }
+
+        @media(max-width: 600px) {
+            .header {
+                padding: 15px;
+            }
+
+            .header-right {
+                width: 100%;
+                justify-content: space-between;
+            }
+
+            .section {
+                padding: 12px;
+            }
+
+            .filter-form input,
+            .filter-form button,
+            .filter-form .reset {
+                width: 100%;
+                text-align: center;
+            }
+
+            .summary-card {
+                padding: 18px;
+            }
+
+            .search-input {
+                width: 100%;
+            }
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="header">
+
+        <h2>Accountant Dashboard</h2>
+
+        <div class="header-right">
+
+            <span>
+                Welcome, {{ session.get('accountant_name', 'Accountant') }}
+            </span>
+
+            <a href="{{ url_for('accountant_logout') }}"
+               onclick="return confirm('Are you sure you want to logout?')">
+                Logout
+            </a>
+
+        </div>
+
+    </div>
+
+    <div class="container">
+
+        <!-- Overall Summary -->
+
+        <div class="summary">
+
+            <div class="summary-card">
+                <h3>Overall Total Amount Paid</h3>
+                <h2>₹ {{ overall.total_paid | default(0, true) }}</h2>
+            </div>
+
+            <div class="summary-card due">
+                <h3>Total Amount Due</h3>
+                <h2>₹ {{ overall.total_due | default(0, true) }}</h2>
+            </div>
+
+            <div class="summary-card students">
+                <h3>Total Students</h3>
+                <h2>{{ overall.total_students | default(0, true) }}</h2>
+            </div>
+
+        </div>
+
+        <!-- Date Filter -->
+
+        <div class="section">
+
+            <h3>Filter Payment By Date</h3>
+
+            <form method="GET"
+                  action="{{ url_for('accountant_dashboard') }}"
+                  class="filter-form">
+
+                <input type="date"
+                       name="from_date"
+                       value="{{ from_date or '' }}">
+
+                <input type="date"
+                       name="to_date"
+                       value="{{ to_date or '' }}">
+
+                <button type="submit">Apply Filter</button>
+
+                <a href="{{ url_for('accountant_dashboard') }}"
+                   class="reset">
+                    Reset
+                </a>
+
+            </form>
+
+            <p class="note">
+                Select From Date and To Date to calculate collection
+                for the selected period.
+            </p>
+
+        </div>
+
+        <!-- Filtered Summary -->
+
+        <div class="section">
+
+            <h3>Selected Date Range Summary</h3>
+
+            <div class="summary">
+
+                <div class="summary-card">
+                    <h3>Filtered Total Paid</h3>
+                    <h2>₹ {{ filtered.filtered_total_paid | default(0, true) }}</h2>
+                </div>
+
+                <div class="summary-card students">
+                    <h3>Students Paid</h3>
+                    <h2>{{ filtered.students_paid | default(0, true) }}</h2>
+                </div>
+
+            </div>
+
+        </div>
+
+        <!-- Search Student By Rec ID -->
+
+        <div class="section">
+
+            <h3>Search Student By Rec ID</h3>
+
+            <form method="GET"
+                  action="{{ url_for('accountant_student_details') }}"
+                  class="filter-form"
+                  autocomplete="off">
+
+                <input
+                    type="text"
+                    name="rec_id"
+                    class="search-input"
+                    placeholder="Enter Recommendation ID"
+                    value="{{ request.args.get('rec_id', '') }}"
+                    required>
+
+                <button type="submit">
+                    Search Student
+                </button>
+
+            </form>
+
+            <p class="note">
+                Enter the Student Recommendation ID to view
+                complete admission and payment details.
+            </p>
+
+        </div>
+
+        <!-- Date Wise Summary -->
+
+        <div class="section">
+
+            <h3>Date-wise Total Collection</h3>
+
+            <div class="table-container">
+
+                <table>
+
+                    <thead>
+                        <tr>
+                            <th>Payment Date</th>
+                            <th>Total Amount Paid</th>
+                        </tr>
+                    </thead>
+
+                    <tbody>
+
+                        {% for item in date_collections %}
+
+                        <tr>
+                            <td>{{ item.payment_date }}</td>
+                            <td>₹ {{ item.total_amount_paid or 0 }}</td>
+                        </tr>
+
+                        {% else %}
+
+                        <tr>
+                            <td colspan="2" class="empty">
+                                No payment records found
+                            </td>
+                        </tr>
+
+                        {% endfor %}
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        </div>
+
+        <!-- Student Payment Records -->
+
+        <div class="section">
+
+            <h3>Student Payment Records</h3>
+
+            <div class="table-container">
+
+                <table>
+
+                    <thead>
+
+                        <tr>
+                            <th>Rec ID</th>
+                            <th>Student ID</th>
+                            <th>Payment Date</th>
+                            <th>Department</th>
+                            <th>Student Name</th>
+                            <th>Total Fees</th>
+                            <th>Amount Paid</th>
+                            <th>Amount Due</th>
+                            <th>Due Date</th>
+                            <th>Counselor Name</th>
+                            <th>Details</th>
+                        </tr>
+
+                    </thead>
+
+                    <tbody>
+
+                        {% for student in students %}
+
+                        <tr>
+
+                            <td>{{ student.rec_id or '-' }}</td>
+
+                            <td>{{ student.student_id or '-' }}</td>
+
+                            <td>{{ student.amount_paid_date or '-' }}</td>
+
+                            <td>{{ student.department or '-' }}</td>
+
+                            <td>{{ student.candidate or '-' }}</td>
+
+                            <td>₹ {{ student.total_fees or 0 }}</td>
+
+                            <td>₹ {{ student.amount_paid or 0 }}</td>
+
+                            <td>₹ {{ student.amount_due or 0 }}</td>
+
+                            <td>{{ student.due_date or '-' }}</td>
+
+                            <!-- Counselor Name -->
+
+                            <td>
+                                {{ student.counselor_name or '-' }}
+                            </td>
+
+                            <td>
+                                <a class="details-link"
+                                   href="{{ url_for('accountant_student_details', rec_id=student.rec_id) }}">
+                                    View
+                                </a>
+                            </td>
+
+                        </tr>
+
+                        {% else %}
+
+                        <tr>
+                            <td colspan="11" class="empty">
+                                No student records found
+                            </td>
+                        </tr>
+
+                        {% endfor %}
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        </div>
+
+    </div>
+
+</body>
+</html>

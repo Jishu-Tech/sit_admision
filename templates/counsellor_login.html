@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Counsellor Login | SIT Admission Portal</title>
+
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: Arial, sans-serif;
+        }
+
+        body {
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 90px 15px 30px;
+            background: linear-gradient(135deg, #eaf1fb, #f8fafc);
+        }
+
+        /* ================= NAVBAR ================= */
+
+        .nav-links {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            min-height: 65px;
+            padding: 12px 5%;
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 30px;
+            background: #173b70;
+            box-shadow: 0 3px 12px rgba(0, 0, 0, 0.12);
+            z-index: 1000;
+        }
+
+        .nav-links a {
+            color: #ffffff;
+            text-decoration: none;
+            font-size: 14px;
+            font-weight: bold;
+            transition: 0.3s;
+        }
+
+        .nav-links a:hover {
+            color: #bfdbfe;
+        }
+
+        /* ================= LOGIN BOX ================= */
+
+        .login-box {
+            width: 100%;
+            max-width: 400px;
+            background: #ffffff;
+            padding: 35px 30px;
+            border-radius: 12px;
+            box-shadow: 0 4px 25px rgba(0, 0, 0, 0.10);
+        }
+
+        h2 {
+            text-align: center;
+            color: #173b70;
+            margin-bottom: 25px;
+            font-size: 25px;
+        }
+
+        input {
+            width: 100%;
+            padding: 13px;
+            margin: 10px 0;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            font-size: 15px;
+            outline: none;
+            transition: 0.3s;
+        }
+
+        input:focus {
+            border-color: #2563eb;
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.10);
+        }
+
+        button {
+            width: 100%;
+            padding: 13px;
+            margin-top: 15px;
+            border: none;
+            border-radius: 6px;
+            background: #2563eb;
+            color: white;
+            font-size: 16px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: 0.3s;
+        }
+
+        button:hover {
+            background: #1d4ed8;
+        }
+
+        /* ================= ERROR MESSAGE ================= */
+
+        .error {
+            padding: 10px;
+            margin-bottom: 12px;
+            color: #dc2626;
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            border-radius: 6px;
+            text-align: center;
+            font-size: 14px;
+        }
+
+        /* ================= BACK LINK ================= */
+
+        .back-link {
+            display: block;
+            text-align: center;
+            margin-top: 22px;
+            text-decoration: none;
+            color: #2563eb;
+            font-size: 14px;
+        }
+
+        .back-link:hover {
+            text-decoration: underline;
+        }
+        /* SIT LOGO */
+        .sit-logo {
+            width: 48px;
+            height: 48px;
+            object-fit: contain;
+            background: white;
+            border-radius: 50%;
+            padding: 3px;
+            margin-right: auto;
+        }
+
+        /* ================= MOBILE RESPONSIVE ================= */
+
+        @media (max-width: 600px) {
+
+            .nav-links {
+                justify-content: center;
+                flex-wrap: wrap;
+                gap: 15px;
+                padding: 15px 10px;
+            }
+
+            .nav-links a {
+                font-size: 12px;
+            }
+
+            body {
+                padding-top: 110px;
+            }
+
+            .login-box {
+                padding: 28px 20px;
+            }
+
+            h2 {
+                font-size: 22px;
+            }
+        }
+
+        @media (max-width: 350px) {
+            .nav-links {
+                gap: 10px;
+            }
+
+            .nav-links a {
+                font-size: 11px;
+            }
+        }
+
+    </style>
+</head>
+
+<body>
+
+    <!-- NAVBAR -->
+    <nav class="nav-links">
+     <img src="{{ url_for('static', filename='assets/sit-logo.png') }}"
+         alt="SIT Logo" class="sit-logo">
+        <a href="{{ url_for('home') }}">HOME</a>
+
+        <a href="#" target="_blank">
+            ABOUT SIT
+        </a>
+
+        <a href="#" target="_blank">
+            OFFICIAL WEBSITE
+        </a>
+
+    </nav>
+
+
+    <!-- COUNSELLOR LOGIN -->
+    <div class="login-box">
+
+        <h2>Counsellor Login</h2>
+
+        {% if error %}
+            <p class="error">{{ error }}</p>
+        {% endif %}
+
+        <form action="{{ url_for('counsellor_login') }}" method="POST">
+
+            <input
+                type="text"
+                name="counsellor_id"
+                placeholder="Counsellor ID"
+                required
+                autocomplete="username"
+            >
+
+            <input
+                type="password"
+                name="password"
+                placeholder="Password"
+                required
+                autocomplete="current-password"
+            >
+
+            <button type="submit">
+                Login
+            </button>
+
+            <a class="back-link" href="{{ url_for('home') }}">
+                ← Back to Home
+            </a>
+
+        </form>
+
+    </div>
+
+</body>
+</html>

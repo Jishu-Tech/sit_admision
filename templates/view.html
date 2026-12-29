@@ -1,0 +1,1006 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Application Details</title>
+
+<style>
+* {
+    box-sizing: border-box;
+}
+
+body {
+    font-family: Arial, sans-serif;
+    background: #f4f6f9;
+    padding: 20px;
+    margin: 0;
+}
+
+.container {
+    max-width: 1100px;
+    margin: auto;
+    background: white;
+    padding: 25px;
+    border-radius: 8px;
+}
+
+h2 {
+    text-align: center;
+    color: #263b5e;
+}
+
+h3 {
+    background: #263b5e;
+    color: white;
+    padding: 10px;
+    border-radius: 4px;
+    margin-top: 25px;
+}
+
+.details {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+}
+
+.item {
+    background: #f8f9fa;
+    border: 1px solid #ddd;
+    padding: 12px;
+    border-radius: 5px;
+    overflow-wrap: anywhere;
+}
+
+.item strong {
+    color: #263b5e;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 12px;
+}
+
+th, td {
+    border: 1px solid #ddd;
+    padding: 10px;
+    text-align: left;
+}
+
+th {
+    background: #eef1f5;
+}
+
+.yes {
+    color: green;
+    font-weight: bold;
+}
+
+.na {
+    color: #777;
+    font-weight: bold;
+}
+
+.file-link {
+    color: #0d6efd;
+    text-decoration: none;
+    display: inline-block;
+    margin: 3px 5px 3px 0;
+    cursor: pointer;
+}
+
+.file-link:hover {
+    text-decoration: underline;
+}
+
+.decision-buttons {
+    display: flex;
+    justify-content: center;
+    gap: 15px;
+    margin: 30px 0;
+    flex-wrap: wrap;
+}
+
+.approve-btn, .reject-btn {
+    border: none;
+    padding: 12px 35px;
+    color: white;
+    font-size: 16px;
+    border-radius: 5px;
+    cursor: pointer;
+}
+
+.approve-btn {
+    background: #198754;
+}
+
+.reject-btn {
+    background: #dc3545;
+}
+
+.back-btn {
+    display: inline-block;
+    background: #263b5e;
+    color: white;
+    text-decoration: none;
+    padding: 10px 20px;
+    border-radius: 5px;
+}
+
+/* FEE ENTRY POPUP */
+
+.fee-modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 999999;
+    background: rgba(0,0,0,0.65);
+    justify-content: center;
+    align-items: center;
+    padding: 15px;
+}
+
+.fee-box {
+    background: white;
+    width: 100%;
+    max-width: 450px;
+    padding: 25px;
+    border-radius: 8px;
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+.fee-box h2 {
+    margin-top: 0;
+    margin-bottom: 20px;
+}
+
+.fee-box label {
+    display: block;
+    font-weight: bold;
+    margin-top: 14px;
+    margin-bottom: 5px;
+    color: #263b5e;
+}
+
+.fee-box input {
+    width: 100%;
+    padding: 11px;
+    border: 1px solid #ccc;
+    border-radius: 5px;
+    font-size: 15px;
+}
+
+.fee-box input:focus {
+    outline: none;
+    border-color: #263b5e;
+}
+
+.fee-box input[readonly] {
+    background: #eef1f5;
+    font-weight: bold;
+}
+
+.fee-buttons {
+    display: flex;
+    gap: 10px;
+    margin-top: 22px;
+    flex-wrap: wrap;
+}
+
+.fee-buttons button {
+    flex: 1;
+}
+
+/* DOCUMENT POPUP */
+
+#documentModal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 9999999;
+    background: rgba(0,0,0,0.75);
+    justify-content: center;
+    align-items: center;
+    padding: 15px;
+}
+
+.popup-box {
+    width: 100%;
+    max-width: 850px;
+    height: 85vh;
+    background: white;
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+
+.popup-header {
+    min-height: 55px;
+    background: #263b5e;
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 15px;
+}
+
+.popup-header button {
+    border: none;
+    padding: 10px 22px;
+    color: white;
+    border-radius: 5px;
+    cursor: pointer;
+    font-size: 14px;
+}
+
+.download-btn {
+    background: #198754;
+}
+
+.cancel-btn {
+    background: #dc3545;
+}
+
+.popup-preview {
+    flex: 1;
+    min-height: 0;
+    padding: 10px;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    overflow: auto;
+}
+
+.popup-preview iframe {
+    width: 100%;
+    height: 100%;
+    border: none;
+}
+
+.popup-preview img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+}
+
+.preview-message {
+    color: #555;
+    text-align: center;
+}
+
+button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+@media(max-width:650px) {
+    body {
+        padding: 8px;
+    }
+
+    .details {
+        grid-template-columns: 1fr;
+    }
+
+    .container {
+        padding: 14px;
+    }
+
+    table {
+        font-size: 13px;
+    }
+
+    th, td {
+        padding: 7px;
+    }
+
+    #documentModal {
+        padding: 8px;
+    }
+
+    .popup-box {
+        height: 85vh;
+    }
+
+    .fee-box {
+        padding: 18px;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+    <h2>Student Application Details</h2>
+
+    <!-- BASIC INFORMATION -->
+
+    <h3>Basic Information</h3>
+
+    <div class="details">
+
+        <div class="item">
+            <strong>Application ID:</strong> {{ admission.id }}
+        </div>
+
+        <div class="item">
+            <strong>Recommendation ID:</strong> {{ admission.rec_id }}
+        </div>
+
+        <div class="item">
+            <strong>Candidate:</strong> {{ admission.candidate }}
+        </div>
+
+        <div class="item">
+            <strong>Guardian:</strong> {{ admission.guardian }}
+        </div>
+
+        <div class="item">
+            <strong>Department:</strong> {{ admission.department }}
+        </div>
+
+        <div class="item">
+            <strong>Admission Type:</strong> {{ admission.admission_type }}
+        </div>
+
+        <div class="item">
+            <strong>Total Fees:</strong>
+            {{ admission.total_fees if admission.total_fees is not none else 'Not Assigned' }}
+        </div>
+
+        <div class="item">
+            <strong>Amount Paid:</strong> {{ admission.amount_paid or 0 }}
+        </div>
+
+        <div class="item">
+            <strong>Amount Due:</strong> {{ admission.amount_due or 0 }}
+        </div>
+
+        <div class="item">
+            <strong>Paid Date:</strong> {{ admission.amount_paid_date or '-' }}
+        </div>
+
+        <div class="item">
+            <strong>Due Date:</strong> {{ admission.due_date or '-' }}
+        </div>
+
+        <div class="item">
+            <strong>Admission Mode:</strong> {{ admission.admission_mode or '-' }}
+        </div>
+
+        <div class="item">
+            <strong>Address:</strong> {{ admission.address or '-' }}
+        </div>
+
+        <div class="item">
+            <strong>Application Date:</strong> {{ admission.created_at or '-' }}
+        </div>
+
+    </div>
+
+
+    <!-- UPLOADED DOCUMENTS -->
+
+    <h3>Uploaded Documents</h3>
+
+    <table>
+        <thead>
+            <tr>
+                <th>Sl No.</th>
+                <th>Document Name</th>
+                <th>Status</th>
+                <th>Uploaded File</th>
+            </tr>
+        </thead>
+
+        <tbody>
+
+        {% for doc in document_rows %}
+
+            <tr>
+                <td>{{ loop.index }}</td>
+
+                <td>{{ doc.document_name }}</td>
+
+                <td>
+                    {% if doc.status == 'Yes' %}
+                        <span class="yes">Uploaded</span>
+                    {% else %}
+                        <span class="na">N/A</span>
+                    {% endif %}
+                </td>
+
+                <td>
+                    {% if doc.files %}
+
+                        {% for file in doc.files %}
+
+                            <a href="#"
+                               class="file-link document-open"
+                               data-view="{{ url_for('view_document', document_id=file.id) | e }}"
+                               data-download="{{ url_for('download_document', document_id=file.id) | e }}"
+                               data-filename="{{ (file.file_name or 'Document') | e }}">
+
+                                {{ file.file_name or 'View File' }}
+
+                            </a>
+
+                        {% endfor %}
+
+                    {% else %}
+                        -
+                    {% endif %}
+                </td>
+            </tr>
+
+        {% endfor %}
+
+        </tbody>
+    </table>
+
+
+    <!-- SIGNATURES -->
+
+    <h3>Signatures</h3>
+
+    <table>
+        <thead>
+            <tr>
+                <th>Signature Name</th>
+                <th>Status</th>
+                <th>File</th>
+            </tr>
+        </thead>
+
+        <tbody>
+
+        {% for sign in signatures %}
+
+            <tr>
+                <td>{{ sign.document_name }}</td>
+
+                <td>
+                    {% if sign.file_name %}
+                        <span class="yes">Uploaded</span>
+                    {% else %}
+                        <span class="na">Not Uploaded</span>
+                    {% endif %}
+                </td>
+
+                <td>
+                    {% if sign.file_name %}
+
+                        <a href="#"
+                           class="file-link document-open"
+                           data-view="{{ url_for('view_document', document_id=sign.id) | e }}"
+                           data-download="{{ url_for('download_document', document_id=sign.id) | e }}"
+                           data-filename="{{ (sign.file_name or 'Signature') | e }}">
+
+                            View Signature
+
+                        </a>
+
+                    {% else %}
+                        -
+                    {% endif %}
+                </td>
+            </tr>
+
+        {% else %}
+
+            <tr>
+                <td colspan="3">No signatures found.</td>
+            </tr>
+
+        {% endfor %}
+
+        </tbody>
+    </table>
+
+
+    <!-- APPROVE AND REJECT -->
+
+    {% if not is_final %}
+
+    <div class="decision-buttons">
+
+        <button class="approve-btn"
+                type="button"
+                id="openFeeForm">
+            Approve
+        </button>
+
+        <button class="reject-btn"
+                type="button"
+                id="rejectButton">
+            Reject
+        </button>
+
+    </div>
+
+    {% endif %}
+
+
+    <!-- BACK BUTTON -->
+
+    <a class="back-btn"
+       href="{{ url_for('final_admissions') if is_final else url_for('dashboard') }}">
+
+        Back
+
+    </a>
+
+</div>
+
+
+<!-- FEE ENTRY POPUP -->
+
+{% if not is_final %}
+
+<div id="feeModal" class="fee-modal">
+
+    <div class="fee-box">
+
+        <h2>Enter Admission Fees</h2>
+
+        <form method="POST"
+              action="{{ url_for('approve_admission', admission_id=admission.id) }}"
+              id="feeForm">
+
+            <label>Total Admission Fees (₹) *</label>
+
+            <input type="number"
+                   name="total_fees"
+                   id="total_fees"
+                   min="0.01"
+                   step="0.01"
+                   required>
+
+            <label>Amount Paid / Booking Amount (₹)</label>
+
+            <input type="number"
+                   name="amount_paid"
+                   id="amount_paid"
+                   min="0"
+                   step="0.01"
+                   value="0">
+
+            <label>Payment Date</label>
+
+            <input type="date"
+                   name="amount_paid_date"
+                   id="amount_paid_date">
+
+            <label>Amount Due (Automatic)</label>
+
+            <input type="number"
+                   id="amount_due_display"
+                   readonly
+                   value="0.00">
+
+            <label>Due Payment Date</label>
+
+            <input type="date"
+                   name="due_date"
+                   id="due_date">
+
+            <div class="fee-buttons">
+
+                <button type="submit"
+                        class="approve-btn"
+                        id="confirmApproval">
+                    Confirm Approval
+                </button>
+
+                <button type="button"
+                        class="reject-btn"
+                        id="closeFeeForm">
+                    Cancel
+                </button>
+
+            </div>
+
+        </form>
+
+    </div>
+
+</div>
+
+{% endif %}
+
+
+<!-- DOCUMENT POPUP -->
+
+<div id="documentModal">
+
+    <div class="popup-box">
+
+        <div class="popup-header">
+
+            <button type="button"
+                    class="download-btn"
+                    id="downloadDocument">
+
+                Download
+
+            </button>
+
+            <button type="button"
+                    class="cancel-btn"
+                    id="cancelDocument">
+
+                Cancel
+
+            </button>
+
+        </div>
+
+        <div class="popup-preview" id="documentPreview"></div>
+
+    </div>
+
+</div>
+
+
+<script>
+(function () {
+
+    "use strict";
+
+    /* =====================================
+       FEE ENTRY POPUP
+    ===================================== */
+
+    const feeModal = document.getElementById("feeModal");
+    const openFeeForm = document.getElementById("openFeeForm");
+    const closeFeeForm = document.getElementById("closeFeeForm");
+
+    if (openFeeForm && feeModal) {
+
+        openFeeForm.addEventListener("click", function () {
+
+            feeModal.style.display = "flex";
+            document.body.style.overflow = "hidden";
+
+        });
+
+    }
+
+    if (closeFeeForm && feeModal) {
+
+        closeFeeForm.addEventListener("click", function () {
+
+            feeModal.style.display = "none";
+            document.body.style.overflow = "";
+
+        });
+
+    }
+
+
+    /* =====================================
+       AUTOMATIC DUE CALCULATION
+    ===================================== */
+
+    const totalInput = document.getElementById("total_fees");
+    const paidInput = document.getElementById("amount_paid");
+    const dueDisplay = document.getElementById("amount_due_display");
+
+    const paidDate = document.getElementById("amount_paid_date");
+    const dueDate = document.getElementById("due_date");
+
+    const feeForm = document.getElementById("feeForm");
+    const confirmApproval = document.getElementById("confirmApproval");
+
+    function calculateDue() {
+
+        if (!totalInput || !paidInput || !dueDisplay) {
+            return 0;
+        }
+
+        const total = Number(totalInput.value) || 0;
+        const paid = Number(paidInput.value) || 0;
+
+        const due = Math.max(0, total - paid);
+
+        dueDisplay.value = due.toFixed(2);
+
+        return due;
+
+    }
+
+    if (totalInput && paidInput) {
+
+        totalInput.addEventListener("input", calculateDue);
+        paidInput.addEventListener("input", calculateDue);
+
+    }
+
+
+    /* =====================================
+       APPROVAL FORM VALIDATION
+    ===================================== */
+
+    if (feeForm) {
+
+        feeForm.addEventListener("submit", function (event) {
+
+            const total = Number(totalInput.value);
+            const paid = Number(paidInput.value || 0);
+            const due = total - paid;
+
+            if (!Number.isFinite(total) || total <= 0) {
+
+                event.preventDefault();
+
+                alert("Enter valid Total Admission Fees.");
+
+                return;
+
+            }
+
+            if (!Number.isFinite(paid) || paid < 0 || paid > total) {
+
+                event.preventDefault();
+
+                alert("Amount Paid cannot be negative or greater than Total Fees.");
+
+                return;
+
+            }
+
+            if (paid > 0 && !paidDate.value) {
+
+                event.preventDefault();
+
+                alert("Please enter Payment Date.");
+
+                return;
+
+            }
+
+            if (due > 0 && !dueDate.value) {
+
+                event.preventDefault();
+
+                alert("Please enter Due Date.");
+
+                return;
+
+            }
+
+            if (!confirm("Are you sure you want to approve this application?")) {
+
+                event.preventDefault();
+
+                return;
+
+            }
+
+            if (confirmApproval) {
+
+                confirmApproval.disabled = true;
+                confirmApproval.textContent = "Approving...";
+
+            }
+
+        });
+
+    }
+
+
+    /* =====================================
+       DOCUMENT POPUP
+    ===================================== */
+
+    const modal = document.getElementById("documentModal");
+    const preview = document.getElementById("documentPreview");
+
+    const downloadButton = document.getElementById("downloadDocument");
+    const cancelButton = document.getElementById("cancelDocument");
+
+    let currentDownloadUrl = "";
+    let currentFileName = "";
+
+    function openDocument(viewUrl, downloadUrl, fileName) {
+
+        currentDownloadUrl = downloadUrl;
+        currentFileName = fileName;
+
+        preview.innerHTML = "";
+
+        const extension = fileName.split(".").pop().toLowerCase();
+
+        if (extension === "pdf") {
+
+            const iframe = document.createElement("iframe");
+
+            iframe.src = viewUrl;
+            iframe.title = fileName;
+
+            preview.appendChild(iframe);
+
+        } else if (["jpg", "jpeg", "png", "gif", "webp"].includes(extension)) {
+
+            const image = document.createElement("img");
+
+            image.src = viewUrl;
+            image.alt = fileName;
+
+            preview.appendChild(image);
+
+        } else {
+
+            const message = document.createElement("p");
+
+            message.className = "preview-message";
+
+            message.textContent =
+                "Preview not available for this file type. Please download the file.";
+
+            preview.appendChild(message);
+
+        }
+
+        modal.style.display = "flex";
+        document.body.style.overflow = "hidden";
+
+    }
+
+
+    // DOCUMENT AND SIGNATURE LINKS
+
+    document.addEventListener("click", function (event) {
+
+        const link = event.target.closest(".document-open");
+
+        if (!link) {
+            return;
+        }
+
+        event.preventDefault();
+
+        const viewUrl = link.dataset.view;
+        const downloadUrl = link.dataset.download;
+        const fileName = link.dataset.filename || "Document";
+
+        if (!viewUrl || !downloadUrl) {
+
+            alert("Document URL is missing.");
+
+            return;
+
+        }
+
+        openDocument(viewUrl, downloadUrl, fileName);
+
+    });
+
+
+    // DOWNLOAD DOCUMENT
+
+    downloadButton.addEventListener("click", function () {
+
+        if (!currentDownloadUrl) {
+
+            alert("Download URL not found.");
+
+            return;
+
+        }
+
+        const link = document.createElement("a");
+
+        link.href = currentDownloadUrl;
+        link.download = currentFileName;
+
+        document.body.appendChild(link);
+
+        link.click();
+
+        link.remove();
+
+    });
+
+
+    // CLOSE DOCUMENT POPUP
+
+    function closeDocument() {
+
+        modal.style.display = "none";
+
+        preview.innerHTML = "";
+
+        currentDownloadUrl = "";
+        currentFileName = "";
+
+        document.body.style.overflow = "";
+
+    }
+
+    cancelButton.addEventListener("click", closeDocument);
+
+
+    // ESC KEY
+
+    document.addEventListener("keydown", function (event) {
+
+        if (event.key === "Escape") {
+
+            closeDocument();
+
+            if (feeModal) {
+
+                feeModal.style.display = "none";
+                document.body.style.overflow = "";
+
+            }
+
+        }
+
+    });
+
+
+    /* =====================================
+       REJECT APPLICATION
+    ===================================== */
+
+    const rejectButton = document.getElementById("rejectButton");
+
+    if (rejectButton) {
+
+        rejectButton.addEventListener("click", function () {
+
+            if (!confirm("Are you sure you want to reject this application?")) {
+                return;
+            }
+
+            let reason = prompt("Enter rejection reason:");
+
+            if (reason === null) {
+                return;
+            }
+
+            reason = reason.trim();
+
+            if (reason === "") {
+
+                alert("Rejection reason is required.");
+
+                return;
+
+            }
+
+            const form = document.createElement("form");
+
+            form.method = "POST";
+
+            form.action = {{ url_for('reject_admission', admission_id=admission.id) | tojson }};
+
+            const input = document.createElement("input");
+
+            input.type = "hidden";
+            input.name = "rejection_reason";
+            input.value = reason;
+
+            form.appendChild(input);
+
+            document.body.appendChild(form);
+
+            form.submit();
+
+        });
+
+    }
+
+})();
+</script>
+
+</body>
+</html>

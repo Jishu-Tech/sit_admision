@@ -1,0 +1,3514 @@
+from flask import (
+    Flask, render_template, request, jsonify,
+    send_file, abort, redirect, url_for, session
+)
+from functools import wraps
+from werkzeug.utils import secure_filename
+from werkzeug.exceptions import HTTPException
+
+from db import get_connection
+from config import SECRET_KEY
+from decimal import Decimal, InvalidOperation
+from datetime import date, datetime
+from io import BytesIO
+import json
+import re
+import secrets
+
+
+app = Flask(__name__)
+app.secret_key = SECRET_KEY
+app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024
+
+
+def counsellor_required(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        if not session.get("counsellor_id"):
+            return redirect(url_for("counsellor_login"))
+        return func(*args, **kwargs)
+    return wrapper
+
+
+def block_counsellor_from_admin_actions():
+    # Counsellors are read-only. Existing admin login/authentication,
+    # if any, should remain responsible for protecting admin routes.
+    if session.get("counsellor_id"):
+        abort(403)
+
+PENDING_TABLE = "apply_student_details"
+APPROVED_TABLE = "apply_student_record"
+
+IMAGE_EXTENSIONS = {"jpg", "jpeg", "png"}
+DOCUMENT_EXTENSIONS = {"jpg", "jpeg", "png", "pdf"}
+
+DOCUMENT_NAMES = {
+    1: "Passport Photo",
+    2: "10th Admit Card",
+    3: "10th Marksheet",
+    4: "12th Marksheet",
+    5: "Diploma Marksheet",
+    6: "Graduation Marksheet",
+    7: "Transfer Certificate",
+    8: "Entrance Admit Card",
+    9: "Entrance Exam Rank Card",
+    10: "Aadhaar Card",
+    11: "Guardian's PAN Card",
+    12: "Anti-Ragging Affidavit",
+    13: "Domicile Certificate",
+    14: "Bank Passbook"
+}
+
+REQUIRED_DOCUMENTS = {1, 2, 3, 10, 11}
+
+SIGNATURE_NAMES = {
+    "Parent / Guardian Signature",
+    "Admission Cell Signature",
+    "Candidate Signature",
+    "Guardian Signature"
+}
+
+
+# =====================================================
+# HELPER FUNCTIONS
+# =====================================================
+
+def get_text(source, key):
+    value = source.get(key, "")
+    return str(value).strip() if value is not None else ""
+
+
+def normalize_rec_id(value):
+    return str(value or "").strip().upper()
+
+
+def generate_student_id(cursor):
+    """Generate a unique Student ID in SIT-YEAR-###### format."""
+    year = date.today().year
+    while True:
+        number = secrets.randbelow(900000) + 100000
+        student_id = f"SIT-{year}-{number}"
+        cursor.execute(f"""
+            SELECT id
+            FROM {APPROVED_TABLE}
+            WHERE student_id = %s
+            LIMIT 1
+        """, (student_id,))
+        if not cursor.fetchone():
+            return student_id
+
+
+def get_decimal(value):
+    if value is None or not str(value).strip():
+        return None
+
+    try:
+        return Decimal(str(value).replace(",", "").strip())
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def get_date(value):
+    if not value:
+        return None
+
+    if isinstance(value, date):
+        return value
+
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (ValueError, TypeError):
+        return None
+
+
+def get_amount_from_text(value):
+    if not value:
+        return None
+
+    match = re.search(
+        r"\d+(?:\.\d{1,2})?",
+        str(value).replace(",", "")
+    )
+
+    return get_decimal(match.group()) if match else None
+
+
+def allowed_file(filename, extensions):
+    return (
+        "." in filename
+        and filename.rsplit(".", 1)[1].lower() in extensions
+    )
+
+
+def error_response(message, status=400):
+    return jsonify({
+        "success": False,
+        "message": message
+    }), status
+
+
+def parse_form_data(raw_data):
+    try:
+        data = json.loads(raw_data) if raw_data else {}
+        return data if isinstance(data, dict) else {}
+
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def safe_rollback(connection):
+    if connection:
+        try:
+            connection.rollback()
+        except Exception:
+            app.logger.exception("ROLLBACK ERROR")
+
+
+def close_database(cursor, connection):
+    if cursor:
+        try:
+            cursor.close()
+        except Exception:
+            app.logger.exception("CURSOR CLOSE ERROR")
+
+    if connection:
+        try:
+            connection.close()
+        except Exception:
+            app.logger.exception("CONNECTION CLOSE ERROR")
+
+
+def get_application_form_data(form_data):
+    data = parse_form_data(form_data)
+
+    if isinstance(data.get("student_data"), dict):
+        return data["student_data"]
+
+    return data
+
+def get_student_card_data(student):
+    form_data = get_application_form_data(student.get("form_data"))
+
+    return {
+        "student_id": student.get("student_id") or "",
+        "rec_id": student.get("rec_id") or "",
+        "candidate": student.get("candidate") or "",
+        "department": student.get("department") or "",
+        "admission_type": student.get("admission_type") or "",
+        "dob": form_data.get("dob", ""),
+        "contact": (
+            form_data.get("contact")
+            or form_data.get("mobile")
+            or form_data.get("phone")
+            or ""
+        ),
+        "email": form_data.get("email", ""),
+        "photo_url": ""
+    }
+
+# =====================================================
+# APPROVED STUDENT FETCH BY REC_ID
+# =====================================================
+
+def get_student_by_rec_id(cursor, rec_id):
+
+    rec_id = normalize_rec_id(rec_id)
+
+    if not rec_id:
+        return None
+
+    cursor.execute(f"""
+        SELECT *
+        FROM {APPROVED_TABLE}
+        WHERE UPPER(TRIM(rec_id)) = %s
+        LIMIT 1
+    """, (rec_id,))
+
+    student = cursor.fetchone()
+
+    if student:
+        student["_record_type"] = "approved"
+
+    return student
+
+
+# =====================================================
+# DOCUMENT HELPERS
+# =====================================================
+
+def prepare_document_rows(all_documents):
+
+    document_rows = []
+
+    for doc_id, doc_name in DOCUMENT_NAMES.items():
+
+        files = [
+            doc for doc in all_documents
+            if doc["document_name"] == doc_name
+            and doc.get("file_name")
+        ]
+
+        document_rows.append({
+            "id": doc_id,
+            "document_name": doc_name,
+            "files": files,
+            "status": "Yes" if files else "N/A"
+        })
+
+    signatures = [
+        doc for doc in all_documents
+        if doc["document_name"] in SIGNATURE_NAMES
+    ]
+
+    return document_rows, signatures
+
+
+def validate_application_documents(all_documents):
+
+    passport_count = 0
+    uploaded_names = set()
+
+    for doc in all_documents:
+
+        if not doc.get("file_name"):
+            continue
+
+        name = doc["document_name"]
+
+        if name == "Passport Photo":
+            passport_count += 1
+
+        uploaded_names.add(name)
+
+    missing_documents = [
+        DOCUMENT_NAMES[doc_id]
+        for doc_id in REQUIRED_DOCUMENTS
+        if DOCUMENT_NAMES[doc_id] not in uploaded_names
+    ]
+
+    if passport_count != 1:
+        missing_documents.append(
+            "Passport Photo must have exactly one file"
+        )
+
+    return missing_documents
+
+
+def get_application_document_status(documents):
+
+    uploaded_names = {
+        doc["document_name"]
+        for doc in documents
+        if doc["document_name"] in DOCUMENT_NAMES.values()
+        and doc["file_name"]
+        and doc["status"] == "Yes"
+    }
+
+    missing = [
+        DOCUMENT_NAMES[doc_id]
+        for doc_id in REQUIRED_DOCUMENTS
+        if DOCUMENT_NAMES[doc_id] not in uploaded_names
+    ]
+
+    passport_count = sum(
+        1 for doc in documents
+        if doc["document_name"] == "Passport Photo"
+        and doc["file_name"]
+        and doc["status"] == "Yes"
+    )
+
+    if passport_count != 1:
+        missing.append(
+            "Passport Photo must have exactly one file"
+        )
+
+    return missing
+
+
+# =====================================================
+# HOME PAGES
+# =====================================================
+
+@app.route("/")
+def home():
+    return render_template("home.html")
+
+
+@app.route("/fst.html")
+def fst():
+    return render_template("fst.html")
+
+
+@app.route("/1st.html")
+def first():
+    return render_template("1st.html")
+
+
+@app.route("/2nd.html")
+def second():
+    rec_id = normalize_rec_id(request.args.get("rec_id", ""))
+    return render_template("2nd.html", rec_id=rec_id)
+
+@app.route("/fees")
+def fees_page():
+    rec_id = request.args.get("rec_id", "")
+
+    if not rec_id:
+        return redirect(url_for("check_admission_status"))
+
+    return render_template("fees.html", rec_id=rec_id)
+
+@app.route("/pending-documents/<path:rec_id>", methods=["GET"])
+def pending_documents(rec_id):
+
+    connection = cursor = None
+
+    try:
+        rec_id = normalize_rec_id(rec_id)
+
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT id, rec_id, candidate, form_data
+            FROM apply_student_details
+            WHERE UPPER(TRIM(rec_id)) = %s
+              AND application_status = 'Pending'
+            LIMIT 1
+        """, (rec_id,))
+
+        application = cursor.fetchone()
+
+        if not application:
+            return jsonify({
+                "success": False,
+                "message": "Pending application not found."
+            }), 404
+
+        # Get candidate name directly from database
+        candidate = str(
+            application.get("candidate") or ""
+        ).strip()
+
+        # Fallback: get candidate from form_data
+        if not candidate:
+            saved_data = parse_form_data(
+                application.get("form_data")
+            )
+
+            candidate = str(
+                saved_data.get("candidate") or ""
+            ).strip()
+
+            if not candidate:
+                recommendation = saved_data.get(
+                    "recommendation", {}
+                )
+
+                if isinstance(recommendation, dict):
+                    candidate = str(
+                        recommendation.get("candidate") or ""
+                    ).strip()
+
+        # Fetch uploaded documents
+        cursor.execute("""
+            SELECT id, document_name, file_name, status
+            FROM document
+            WHERE apply_id = %s
+              AND file_name IS NOT NULL
+              AND status = 'Yes'
+            ORDER BY id DESC
+        """, (application["id"],))
+
+        documents = cursor.fetchall()
+
+        uploaded_list = []
+        file_urls = {}
+
+        for doc in documents:
+
+            doc_name = doc["document_name"]
+
+            if doc_name not in DOCUMENT_NAMES.values():
+                continue
+
+            if doc_name not in uploaded_list:
+                uploaded_list.append(doc_name)
+
+            for doc_id, name in DOCUMENT_NAMES.items():
+
+                if name == doc_name:
+                    if str(doc_id) not in file_urls:
+                        file_urls[str(doc_id)] = url_for(
+                            "view_document",
+                            document_id=doc["id"]
+                        )
+                    break
+
+        return jsonify({
+            "success": True,
+            "candidate": candidate or "Not Found",
+            "rec_id": application["rec_id"],
+            "uploaded_list": uploaded_list,
+            "file_urls": file_urls
+        })
+
+    except Exception:
+        app.logger.exception("PENDING DOCUMENT FETCH ERROR")
+
+        return jsonify({
+            "success": False,
+            "message": "Unable to fetch candidate information."
+        }), 500
+
+    finally:
+        close_database(cursor, connection)
+# =====================================================
+# ADMISSION FORM
+# FETCH ONLY APPROVED RECORD + UPLOADED DOCUMENTS
+# =====================================================
+
+@app.route("/admission.html")
+def admission():
+
+    rec_id = normalize_rec_id(
+        request.args.get("rec_id", "")
+    )
+
+    student_data = {}
+    uploaded_documents = []
+    student_found = False
+    error = ""
+
+    connection = cursor = None
+
+    try:
+
+        if rec_id:
+
+            connection = get_connection()
+            cursor = connection.cursor(dictionary=True)
+
+            # Search ONLY in apply_student_record
+            student = get_student_by_rec_id(cursor, rec_id)
+
+            if student:
+
+                student_found = True
+
+                # Parse saved form data from database
+                form_data = get_application_form_data(
+                    student.get("form_data")
+                )
+
+                if not isinstance(form_data, dict):
+                    form_data = {}
+
+                # Database values
+                database_values = {
+
+                    "rec_id": student.get("rec_id") or "",
+
+                    "student_id": student.get("student_id") or "",
+
+                    "candidate": student.get("candidate") or "",
+
+                    "guardian": student.get("guardian") or "",
+
+                    "department": student.get("department") or "",
+
+                    "admission_type": student.get("admission_type") or "",
+
+                    "total_fees": str(
+                        student.get("total_fees") or ""
+                    ),
+
+                    "amount_paid": str(
+                        student.get("amount_paid") or 0
+                    ),
+
+                    "amount_due": str(
+                        student.get("amount_due") or 0
+                    ),
+
+                    "amount_paid_date": (
+                        student["amount_paid_date"].isoformat()
+                        if student.get("amount_paid_date")
+                        else ""
+                    ),
+
+                    "due_date": (
+                        student["due_date"].isoformat()
+                        if student.get("due_date")
+                        else ""
+                    ),
+
+                    "admission_mode": (
+                        student.get("admission_mode") or ""
+                    ),
+
+                    "address": student.get("address") or "",
+
+                    "documents_pending": (
+                        student.get("documents_pending") or ""
+                    )
+                }
+
+                # Fill missing values in saved form data
+                for key, value in database_values.items():
+
+                    if form_data.get(key) in (None, ""):
+                        form_data[key] = value
+
+                # Recommendation information
+                recommendation = form_data.get(
+                    "recommendation", {}
+                )
+
+                if not isinstance(recommendation, dict):
+                    recommendation = {}
+
+                recommendation.update(database_values)
+
+                form_data["recommendation"] = recommendation
+
+                # IMPORTANT:
+                # admission.html reads studentData.form_data
+                # So send data in this structure.
+                student_data = {
+                    "form_data": form_data,
+                    "recommendation": recommendation,
+                    **database_values,
+                    "_record_type": "approved"
+                }
+
+                # Fetch documents using approved admission ID
+                cursor.execute("""
+                    SELECT
+                        id,
+                        admission_id,
+                        document_name,
+                        status,
+                        file_name,
+                        file_type,
+                        created_at
+                    FROM document
+                    WHERE admission_id = %s
+                    ORDER BY id DESC
+                """, (student["id"],))
+
+                uploaded_documents = cursor.fetchall()
+
+            else:
+
+                error = (
+                    "No approved student found for this "
+                    "Recommendation ID."
+                )
+
+    except Exception:
+
+        app.logger.exception("ADMISSION AUTO FILL ERROR")
+
+        error = (
+            "Unable to load student information from database."
+        )
+
+    finally:
+
+        close_database(cursor, connection)
+
+        return render_template(
+            "admission.html",
+            student_data=student_data,
+            student_found=student_found,
+            rec_id=rec_id,
+            uploaded_documents=uploaded_documents,
+            error=error
+        )
+        
+# =====================================================
+# FINAL ADMISSION SAVE
+# Updates existing approved student record
+# =====================================================
+@app.route("/save-final-admission", methods=["POST"])
+def save_final_admission():
+
+    connection = cursor = None
+
+    try:
+        rec_id = normalize_rec_id(
+            request.form.get("rec_id", "")
+        )
+
+        student_id = get_text(request.form, "student_id")
+
+        if not rec_id or not student_id:
+            return error_response(
+                "Recommendation ID and Student ID are required."
+            )
+
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        connection.start_transaction()
+
+        # Find the existing approved student.
+        cursor.execute(f"""
+            SELECT *
+            FROM {APPROVED_TABLE}
+            WHERE UPPER(TRIM(rec_id)) = %s
+              AND student_id = %s
+            LIMIT 1
+            FOR UPDATE
+        """, (rec_id.upper(), student_id))
+
+        student = cursor.fetchone()
+
+        if not student:
+            connection.rollback()
+            return error_response(
+                "Approved student not found.",
+                404
+            )
+
+        # Preserve existing form data.
+        saved_data = parse_form_data(
+            student.get("form_data")
+        )
+
+        # Save submitted text fields.
+        submitted_data = request.form.to_dict(flat=True)
+
+        for key in (
+            "recommendation_data",
+            "student_id",
+            "rec_id"
+        ):
+            submitted_data.pop(key, None)
+
+        saved_data.update(submitted_data)
+
+        # Student information.
+        candidate = (
+            get_text(request.form, "candidate")
+            or student.get("candidate")
+            or ""
+        )
+
+        guardian = (
+            get_text(request.form, "guardian")
+            or student.get("guardian")
+            or ""
+        )
+
+        department = (
+            get_text(request.form, "department")
+            or student.get("department")
+            or ""
+        )
+
+        admission_type = (
+            get_text(request.form, "admission_type")
+            or student.get("admission_type")
+            or ""
+        )
+
+        if admission_type == "Direct":
+            admission_type = "Full"
+
+        elif admission_type == "Counseling":
+            admission_type = "Provisional"
+
+        if admission_type not in ("Full", "Provisional"):
+            connection.rollback()
+            return error_response("Invalid Admission Type.")
+
+        # Final admission status and date.
+        final_status = "admitted"
+        final_date = datetime.now()
+
+        saved_data["student_id"] = student_id
+        saved_data["rec_id"] = rec_id
+
+        saved_data["candidate"] = candidate
+        saved_data["guardian"] = guardian
+        saved_data["department"] = department
+        saved_data["admission_type"] = admission_type
+
+        saved_data["final_admission_status"] = final_status
+        saved_data["final_admission_date"] = (
+            final_date.isoformat(timespec="seconds")
+        )
+
+        # Upload final admission documents.
+        upload_fields = [
+            ("passport_photo", "Passport Photo"),
+            ("candidate_signature", "Candidate Signature"),
+            ("guardian_signature", "Guardian Signature")
+        ]
+
+        for field_name, document_name in upload_fields:
+
+            uploaded = request.files.get(field_name)
+
+            if not uploaded or not uploaded.filename:
+                connection.rollback()
+
+                return error_response(
+                    f"Please upload {document_name}."
+                )
+
+            filename = secure_filename(uploaded.filename)
+
+            if not allowed_file(filename, IMAGE_EXTENSIONS):
+                connection.rollback()
+
+                return error_response(
+                    f"{document_name} must be JPG, JPEG or PNG."
+                )
+
+            file_data = uploaded.read()
+
+            if not file_data:
+                connection.rollback()
+
+                return error_response(
+                    f"{document_name} file is empty."
+                )
+
+            if len(file_data) > 2 * 1024 * 1024:
+                connection.rollback()
+
+                return error_response(
+                    f"{document_name} must be below 2 MB."
+                )
+
+            # Remove old version of this document.
+            cursor.execute("""
+                DELETE FROM document
+                WHERE admission_id = %s
+                  AND document_name = %s
+            """, (
+                student["id"],
+                document_name
+            ))
+
+            # Save new document.
+            cursor.execute("""
+                INSERT INTO document (
+                    admission_id,
+                    apply_id,
+                    document_name,
+                    status,
+                    file_name,
+                    file_type,
+                    file_data
+                )
+                VALUES (%s, NULL, %s, 'Yes', %s, %s, %s)
+            """, (
+                student["id"],
+                document_name,
+                filename,
+                uploaded.mimetype or "image/jpeg",
+                file_data
+            ))
+
+        # Update existing approved record.
+        cursor.execute(f"""
+            UPDATE {APPROVED_TABLE}
+            SET candidate = %s,
+                guardian = %s,
+                department = %s,
+                admission_type = %s,
+                form_data = %s,
+                final_admission_status = %s,
+                final_admission_date = %s
+            WHERE id = %s
+        """, (
+            candidate,
+            guardian,
+            department,
+            admission_type,
+            json.dumps(saved_data, ensure_ascii=False),
+            final_status,
+            final_date,
+            student["id"]
+        ))
+
+        # Get the newly uploaded passport photo.
+        cursor.execute("""
+            SELECT id
+            FROM document
+            WHERE admission_id = %s
+              AND document_name = 'Passport Photo'
+              AND status = 'Yes'
+            ORDER BY id DESC
+            LIMIT 1
+        """, (student["id"],))
+
+        photo_record = cursor.fetchone()
+
+        photo_url = ""
+
+        if photo_record:
+            photo_url = url_for(
+                "view_document",
+                document_id=photo_record["id"]
+            )
+
+        # Do not change last_pulled_counsellor_id.
+        connection.commit()
+
+        # Prepare ID card information.
+        updated_student = {
+            **student,
+            "student_id": student_id,
+            "candidate": candidate,
+            "guardian": guardian,
+            "department": department,
+            "admission_type": admission_type,
+            "form_data": json.dumps(
+                saved_data,
+                ensure_ascii=False
+            )
+        }
+
+        card_data = get_student_card_data(updated_student)
+
+        # Ensure all required ID card fields are present.
+        card_data.update({
+            "student_id": student_id,
+            "candidate": candidate,
+            "department": department,
+            "admission_type": admission_type,
+            "dob": saved_data.get("dob", ""),
+            "contact": saved_data.get("contact", ""),
+            "photo_url": photo_url,
+            "passport_photo_url": photo_url
+        })
+
+        return jsonify({
+            "success": True,
+            "message": "Final Admission completed successfully.",
+            "status": "admitted",
+            "rec_id": rec_id,
+            "student_id": student_id,
+            "student": card_data,
+            "student_id_card_url": url_for(
+                "student_id_card",
+                rec_id=rec_id,
+                student_id=student_id
+            )
+        })
+
+    except Exception:
+
+        safe_rollback(connection)
+
+        app.logger.exception(
+            "FINAL ADMISSION SAVE ERROR"
+        )
+
+        return error_response(
+            "Final Admission could not be saved. Please try again.",
+            500
+        )
+
+    finally:
+        close_database(cursor, connection)
+# =====================================================
+# 1. SAVE / UPDATE STUDENT APPLICATION
+# =====================================================
+
+
+@app.route("/save-admission", methods=["POST"])
+def save_admission():
+
+    connection = cursor = None
+
+    try:
+        recommendation_raw = get_text(
+            request.form, "recommendation_data"
+        )
+
+        recommendation_data = {}
+
+        if recommendation_raw:
+            try:
+                recommendation_data = json.loads(
+                    recommendation_raw
+                )
+            except json.JSONDecodeError:
+                return error_response("Invalid recommendation data.")
+
+        if not isinstance(recommendation_data, dict):
+            recommendation_data = {}
+
+        recommendation = recommendation_data.get(
+            "recommendation", recommendation_data
+        )
+
+        if not isinstance(recommendation, dict):
+            recommendation = {}
+
+        rec_id = normalize_rec_id(
+            get_text(request.form, "rec_id")
+            or recommendation.get("rec_id", "")
+        )
+
+        candidate = (
+            get_text(request.form, "candidate")
+            or str(recommendation.get("candidate", "")).strip()
+        )
+
+        guardian = (
+            get_text(request.form, "guardian")
+            or str(recommendation.get("guardian", "")).strip()
+            or str(recommendation.get("father_name", "")).strip()
+            or get_text(request.form, "father_name")
+            or "Not Provided"
+        )
+
+        department = (
+            get_text(request.form, "department")
+            or str(recommendation.get("department", "")).strip()
+        )
+
+        admission_type = (
+            get_text(request.form, "admission_type")
+            or str(recommendation.get("admission_type", "")).strip()
+        )
+
+        if admission_type == "Direct":
+            admission_type = "Full"
+        elif admission_type == "Counseling":
+            admission_type = "Provisional"
+
+        admission_mode = (
+            get_text(request.form, "admission_mode")
+            or str(recommendation.get("admission_mode", "")).strip()
+        )
+
+        documents_pending = (
+            get_text(request.form, "documents_pending")
+            or str(recommendation.get("documents_pending", ""))
+        )
+
+        if not rec_id:
+            return error_response("Recommendation ID is missing.")
+
+        if not candidate or not department:
+            return error_response(
+                "Candidate and Department are required."
+            )
+
+        if admission_type not in ("Full", "Provisional"):
+            return error_response("Invalid Admission Type.")
+
+        # Student does not enter any admission fee.
+        total_fees = Decimal("0.00")
+        amount_paid = Decimal("0.00")
+        amount_due = Decimal("0.00")
+        amount_paid_date = None
+        due_date = None
+
+        complete_form_data = request.form.to_dict(flat=True)
+
+        # Remove any fee values sent by the student.
+        for key in (
+            "total_fees",
+            "amount_paid",
+            "amount_due",
+            "amount_paid_date",
+            "due_date"
+        ):
+            complete_form_data.pop(key, None)
+
+        complete_form_data["recommendation"] = {
+            **recommendation,
+            "rec_id": rec_id,
+            "candidate": candidate,
+            "guardian": guardian,
+            "department": department,
+            "admission_type": admission_type,
+            "admission_mode": admission_mode,
+            "documents_pending": documents_pending,
+            "total_fees": "",
+            "amount_paid": "",
+            "amount_due": "",
+            "amount_paid_date": "",
+            "due_date": ""
+        }
+
+        complete_form_data["recommendation_data"] = (
+            recommendation_data
+        )
+
+        connection = get_connection()
+        cursor = connection.cursor()
+
+        # Do not overwrite approved applications.
+        cursor.execute(f"""
+            SELECT id
+            FROM {APPROVED_TABLE}
+            WHERE UPPER(TRIM(rec_id)) = %s
+            LIMIT 1
+        """, (rec_id,))
+
+        if cursor.fetchone():
+            return error_response(
+                "This Recommendation ID is already approved.",
+                409
+            )
+
+        cursor.execute(f"""
+            SELECT id, application_status
+            FROM {PENDING_TABLE}
+            WHERE UPPER(TRIM(rec_id)) = %s
+            LIMIT 1
+        """, (rec_id,))
+
+        existing = cursor.fetchone()
+
+        values = (
+            candidate,
+            guardian,
+            department,
+            admission_type,
+            total_fees,
+            amount_paid,
+            amount_paid_date,
+            amount_due,
+            due_date,
+            admission_mode,
+            get_text(request.form, "address") or None,
+            documents_pending,
+            json.dumps(
+                complete_form_data,
+                ensure_ascii=False
+            )
+        )
+
+        if existing:
+
+            apply_id, app_status = existing
+
+            if app_status != "Pending":
+                return error_response(
+                    "This application is not pending and cannot be edited.",
+                    409
+                )
+
+            cursor.execute(f"""
+                UPDATE {PENDING_TABLE}
+                SET candidate=%s,
+                    guardian=%s,
+                    department=%s,
+                    admission_type=%s,
+                    total_fees=%s,
+                    amount_paid=%s,
+                    amount_paid_date=%s,
+                    amount_due=%s,
+                    due_date=%s,
+                    admission_mode=%s,
+                    address=%s,
+                    documents_pending=%s,
+                    form_data=%s
+                WHERE id=%s
+            """, values + (apply_id,))
+
+        else:
+
+            cursor.execute(f"""
+                INSERT INTO {PENDING_TABLE} (
+                    rec_id,
+                    candidate,
+                    guardian,
+                    department,
+                    admission_type,
+                    total_fees,
+                    amount_paid,
+                    amount_paid_date,
+                    amount_due,
+                    due_date,
+                    admission_mode,
+                    address,
+                    documents_pending,
+                    form_data
+                )
+                VALUES (
+                    %s,%s,%s,%s,%s,%s,%s,
+                    %s,%s,%s,%s,%s,%s,%s
+                )
+            """, (rec_id,) + values)
+
+            apply_id = cursor.lastrowid
+
+        # Save signatures.
+        signature_fields = [
+            ("candidate_signature", "Candidate Signature"),
+            ("guardian_signature", "Guardian Signature"),
+            ("parent_signature", "Parent / Guardian Signature"),
+            ("admission_signature", "Admission Cell Signature")
+        ]
+
+        for field_name, label in signature_fields:
+
+            uploaded = request.files.get(field_name)
+
+            if not uploaded or not uploaded.filename:
+                continue
+
+            filename = secure_filename(uploaded.filename)
+
+            if not allowed_file(filename, IMAGE_EXTENSIONS):
+                raise ValueError(
+                    f"{label} must be JPG, JPEG or PNG."
+                )
+
+            file_data = uploaded.read()
+
+            if not file_data:
+                raise ValueError(f"{label} file is empty.")
+
+            if len(file_data) > 2 * 1024 * 1024:
+                raise ValueError(
+                    f"{label} image must be below 2 MB."
+                )
+
+            cursor.execute("""
+                DELETE FROM document
+                WHERE apply_id = %s
+                  AND document_name = %s
+            """, (apply_id, label))
+
+            cursor.execute("""
+                INSERT INTO document (
+                    admission_id,
+                    apply_id,
+                    document_name,
+                    status,
+                    file_name,
+                    file_type,
+                    file_data
+                )
+                VALUES (NULL,%s,%s,'Yes',%s,%s,%s)
+            """, (
+                apply_id,
+                label,
+                filename,
+                uploaded.mimetype or "image/jpeg",
+                file_data
+            ))
+
+        connection.commit()
+
+        return jsonify({
+            "success": True,
+            "message": (
+                "Student application updated successfully."
+                if existing
+                else "Student application submitted successfully."
+            ),
+            "rec_id": rec_id,
+            "apply_id": apply_id
+        })
+
+    except ValueError as e:
+        safe_rollback(connection)
+        return error_response(str(e))
+
+    except Exception as e:
+        safe_rollback(connection)
+        app.logger.exception("APPLICATION SAVING ERROR")
+        return error_response(
+            "Application saving failed: " + str(e), 500
+        )
+
+    finally:
+        close_database(cursor, connection)
+
+
+
+# =====================================================
+# 2. SUBMIT STUDENT DOCUMENTS
+# =====================================================
+
+@app.route("/submit", methods=["POST"])
+def submit_documents():
+
+    connection = cursor = None
+
+    try:
+
+        rec_id = normalize_rec_id(
+            get_text(request.form, "rec_id")
+        )
+
+        if not rec_id:
+            return error_response(
+                "Recommendation ID is missing."
+            )
+
+        connection = get_connection()
+        cursor = connection.cursor()
+
+        cursor.execute(f"""
+            SELECT id, form_data, documents_pending
+            FROM {PENDING_TABLE}
+            WHERE UPPER(TRIM(rec_id)) = %s
+            AND application_status = 'Pending'
+            LIMIT 1
+        """, (rec_id,))
+
+        application = cursor.fetchone()
+
+        if not application:
+            return error_response(
+                "Pending student application not found.",
+                404
+            )
+
+        apply_id = application[0]
+        raw_form_data = application[1]
+        old_pending = application[2] or ""
+
+        saved_data = parse_form_data(raw_form_data)
+
+        prepared_documents = []
+        checklist_data = {}
+
+        uploaded_document_ids = set()
+
+        # Process all 14 documents
+        for doc_id, doc_name in DOCUMENT_NAMES.items():
+
+            files = [
+                f for f in request.files.getlist(
+                    f"document_{doc_id}"
+                )
+                if f and f.filename and f.filename.strip()
+            ]
+
+            # Passport photo must be exactly one
+            if doc_id == 1 and len(files) != 1:
+                raise ValueError(
+                    "Please upload exactly one Passport Photo."
+                )
+
+            # Mandatory documents
+            if doc_id in REQUIRED_DOCUMENTS and not files:
+                raise ValueError(
+                    f"{doc_name} is mandatory. Please upload it."
+                )
+
+            status = "Yes" if files else "N/A"
+
+            file_data_list = []
+
+            for uploaded in files:
+
+                filename = secure_filename(
+                    uploaded.filename
+                )
+
+                if not allowed_file(
+                    filename,
+                    DOCUMENT_EXTENSIONS
+                ):
+                    raise ValueError(
+                        f"Invalid file type for {doc_name}."
+                    )
+
+                data = uploaded.read()
+
+                if not data:
+                    raise ValueError(
+                        f"{doc_name} file is empty."
+                    )
+
+                if len(data) > 10 * 1024 * 1024:
+                    raise ValueError(
+                        f"{doc_name} file must be below 10 MB."
+                    )
+
+                file_data_list.append((
+                    filename,
+                    uploaded.mimetype or
+                    "application/octet-stream",
+                    data
+                ))
+
+            if files:
+                uploaded_document_ids.add(doc_id)
+
+            prepared_documents.append((
+                doc_name,
+                status,
+                file_data_list
+            ))
+
+            checklist_data[str(doc_id)] = {
+                "document_name": doc_name,
+                "status": status,
+                "uploaded_files": len(file_data_list)
+            }
+
+        # Delete previous checklist records
+        names = list(DOCUMENT_NAMES.values())
+
+        placeholders = ",".join(
+            ["%s"] * len(names)
+        )
+
+        cursor.execute(
+            f"""
+            DELETE FROM document
+            WHERE apply_id = %s
+            AND document_name IN ({placeholders})
+            """,
+            (apply_id, *names)
+        )
+
+        # Save uploaded documents
+        for doc_name, status, file_list in prepared_documents:
+
+            if file_list:
+
+                for filename, mime_type, data in file_list:
+
+                    cursor.execute("""
+                        INSERT INTO document (
+                            admission_id,
+                            apply_id,
+                            document_name,
+                            status,
+                            file_name,
+                            file_type,
+                            file_data
+                        )
+                        VALUES (NULL,%s,%s,%s,%s,%s,%s)
+                    """, (
+                        apply_id,
+                        doc_name,
+                        status,
+                        filename,
+                        mime_type,
+                        data
+                    ))
+
+            else:
+
+                cursor.execute("""
+                    INSERT INTO document (
+                        admission_id,
+                        apply_id,
+                        document_name,
+                        status,
+                        file_name,
+                        file_type,
+                        file_data
+                    )
+                    VALUES (NULL,%s,%s,'N/A',NULL,NULL,NULL)
+                """, (
+                    apply_id,
+                    doc_name
+                ))
+
+        # Update checklist in form_data
+        saved_data["document_checklist"] = {
+            "documents": checklist_data
+        }
+
+        # -------------------------------------------------
+        # REMOVE ONLY UPLOADED DOCUMENTS FROM PENDING LIST
+        # -------------------------------------------------
+
+        pending_text = old_pending.strip()
+
+        # Also use pending text submitted from checklist page
+        submitted_pending = get_text(
+            request.form,
+            "documents_pending"
+        ).strip()
+
+        if submitted_pending:
+            pending_text = submitted_pending
+
+        # Document names which were uploaded successfully
+        uploaded_names = {
+            DOCUMENT_NAMES[doc_id].strip().lower()
+            for doc_id in uploaded_document_ids
+        }
+
+        # Split pending items by newline, comma or semicolon
+        pending_items = [
+            item.strip()
+            for item in pending_text.replace(
+                ";", "\n"
+            ).replace(
+                ",", "\n"
+            ).splitlines()
+            if item.strip()
+        ]
+
+        remaining_items = []
+
+        for item in pending_items:
+
+            normalized_item = item.strip().lower()
+
+            # Remove only exact uploaded document names
+            if normalized_item in uploaded_names:
+                continue
+
+            remaining_items.append(item)
+
+        remaining_pending = "\n".join(
+            remaining_items
+        )
+
+        # Save remaining pending documents to database
+        saved_data["documents_pending"] = remaining_pending
+
+        cursor.execute(f"""
+            UPDATE {PENDING_TABLE}
+            SET form_data = %s,
+                documents_pending = %s
+            WHERE id = %s
+        """, (
+            json.dumps(
+                saved_data,
+                ensure_ascii=False
+            ),
+            remaining_pending,
+            apply_id
+        ))
+
+        connection.commit()
+
+        return jsonify({
+            "success": True,
+            "message": "Application documents submitted successfully.",
+            "rec_id": rec_id,
+            "apply_id": apply_id,
+            "documents_pending": remaining_pending
+        })
+
+    except ValueError as e:
+
+        safe_rollback(connection)
+
+        return error_response(str(e))
+
+    except Exception as e:
+
+        safe_rollback(connection)
+
+        app.logger.exception(
+            "DOCUMENT SUBMISSION ERROR"
+        )
+
+        return error_response(
+            str(e),
+            500
+        )
+
+    finally:
+
+        close_database(cursor, connection)
+
+
+
+# =====================================================
+# COUNSELLOR LOGIN + APPLICATION VIEW LOCK
+# =====================================================
+
+@app.route("/counsellor-login", methods=["GET", "POST"])
+def counsellor_login():
+
+    if session.get("counsellor_id"):
+        return redirect(url_for("counsellor_dashboard"))
+
+    error = ""
+
+    if request.method == "POST":
+        counsellor_id = get_text(request.form, "counsellor_id").upper()
+        password = get_text(request.form, "password")
+        connection = cursor = None
+
+        try:
+            connection = get_connection()
+            cursor = connection.cursor(dictionary=True)
+            cursor.execute("""
+                SELECT counsellor_id, name
+                FROM counsellors
+                WHERE UPPER(counsellor_id) = %s
+                  AND password = %s
+                  AND is_active = 1
+                LIMIT 1
+            """, (counsellor_id, password))
+            counsellor = cursor.fetchone()
+
+            if counsellor:
+                session.clear()
+                session["counsellor_id"] = counsellor["counsellor_id"]
+                session["counsellor_name"] = counsellor["name"]
+                return redirect(url_for("counsellor_dashboard"))
+
+            error = "Invalid Counsellor ID or password."
+
+        except Exception:
+            app.logger.exception("COUNSELLOR LOGIN ERROR")
+            error = "Login failed. Please try again."
+
+        finally:
+            close_database(cursor, connection)
+
+    return render_template("counsellor_login.html", error=error)
+
+
+@app.route("/counsellor-logout", methods=["POST", "GET"])
+@counsellor_required
+def counsellor_logout():
+    # The active page releases its own lock using pagehide before logout.
+    session.clear()
+    return redirect(url_for("counsellor_login"))
+
+
+# =====================================================
+# COUNSELLOR DASHBOARD VIEW LOCK
+# =====================================================
+# =====================================================
+# COUNSELLOR DASHBOARD
+# =====================================================
+
+@app.route("/counsellor-dashboard")
+@counsellor_required
+def counsellor_dashboard():
+
+    connection = cursor = None
+
+    current_id = str(
+        session.get("counsellor_id") or ""
+    ).strip()
+
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        # ==========================================
+        # 1. Clear expired application locks
+        # ==========================================
+
+        cursor.execute(f"""
+            UPDATE {PENDING_TABLE}
+            SET viewing_counsellor_id = NULL,
+                viewing_since = NULL
+            WHERE viewing_since IS NOT NULL
+              AND viewing_since < DATE_SUB(
+                  NOW(), INTERVAL 3 MINUTE
+              )
+        """)
+
+        connection.commit()
+
+        # ==========================================
+        # 2. Pending Applications
+        # ==========================================
+
+        cursor.execute(f"""
+            SELECT
+                a.*,
+                (
+                    a.viewing_since IS NULL
+                    OR a.viewing_since < DATE_SUB(
+                        NOW(), INTERVAL 3 MINUTE
+                    )
+                ) AS lock_expired
+
+            FROM {PENDING_TABLE} a
+
+            WHERE a.application_status = 'Pending'
+
+              AND (
+                    a.last_pulled_counsellor_id IS NULL
+
+                    OR TRIM(a.last_pulled_counsellor_id) = ''
+
+                    OR UPPER(TRIM(
+                        a.last_pulled_counsellor_id
+                    )) = UPPER(TRIM(%s))
+              )
+
+            ORDER BY a.id DESC
+        """, (current_id,))
+
+        admissions = cursor.fetchall()
+
+        for item in admissions:
+
+            holder = str(
+                item.get("viewing_counsellor_id") or ""
+            ).strip()
+
+            item["can_open"] = (
+                not holder
+                or item.get("lock_expired")
+                or holder.upper() == current_id.upper()
+            )
+
+            item.pop("viewing_counsellor_id", None)
+            item.pop("last_pulled_counsellor_id", None)
+            item.pop("viewing_since", None)
+
+        # ==========================================
+        # 3. My Pulled Applications
+        # ==========================================
+
+        cursor.execute(f"""
+            SELECT
+                id,
+                rec_id,
+                candidate,
+                department,
+                application_status AS record_status,
+                last_pulled_at,
+                'pending' AS record_type
+
+            FROM {PENDING_TABLE}
+
+            WHERE UPPER(TRIM(last_pulled_counsellor_id))
+                  = UPPER(TRIM(%s))
+
+            ORDER BY last_pulled_at DESC, id DESC
+        """, (current_id,))
+
+        my_pulled_applications = cursor.fetchall()
+
+        # ==========================================
+        # 4. My Approved Applications
+        # ==========================================
+
+        cursor.execute(f"""
+            SELECT
+                id,
+                rec_id,
+                candidate,
+                department,
+                'Approved' AS record_status,
+                last_pulled_at,
+                'final' AS record_type
+
+            FROM {APPROVED_TABLE}
+
+            WHERE UPPER(TRIM(last_pulled_counsellor_id))
+                  = UPPER(TRIM(%s))
+
+            ORDER BY last_pulled_at DESC, id DESC
+        """, (current_id,))
+
+        approved_applications = cursor.fetchall()
+
+        my_pulled_applications.extend(
+            approved_applications
+        )
+
+        my_pulled_applications.sort(
+            key=lambda row: row.get("last_pulled_at")
+            or datetime.min,
+            reverse=True
+        )
+
+        # ==========================================
+        # 5. My Admitted Students
+        # ==========================================
+
+        cursor.execute(f"""
+            SELECT
+                id,
+                rec_id,
+                student_id,
+                candidate,
+                guardian,
+                department,
+                admission_type,
+                final_admission_status,
+                final_admission_date
+
+            FROM {APPROVED_TABLE}
+
+            WHERE UPPER(TRIM(last_pulled_counsellor_id))
+                  = UPPER(TRIM(%s))
+
+              AND LOWER(TRIM(final_admission_status))
+                  = 'admitted'
+
+            ORDER BY final_admission_date DESC, id DESC
+        """, (current_id,))
+
+        take_admission_under_me = cursor.fetchall()
+
+        # ==========================================
+        # 6. Dashboard
+        # ==========================================
+
+        return render_template(
+            "counsellor_dashboard.html",
+
+            applications=admissions,
+            admissions=admissions,
+
+            my_pulled_applications=my_pulled_applications,
+
+            take_admission_under_me=take_admission_under_me,
+
+            counsellor_id=current_id,
+
+            counsellor_name=session.get(
+                "counsellor_name", ""
+            )
+        )
+
+    except Exception as e:
+
+        app.logger.exception(
+            "COUNSELLOR DASHBOARD ERROR"
+        )
+
+        return (
+            f"Counsellor Dashboard Error: {str(e)}",
+            500
+        )
+
+    finally:
+        close_database(cursor, connection)
+
+
+@app.route("/counsellor-view/<int:admission_id>")
+@counsellor_required
+def counsellor_view(admission_id):
+    connection = cursor = None
+    current_id = str(session.get("counsellor_id") or "").strip()
+
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+        connection.start_transaction()
+
+        # Application খুঁজে বের করা
+        cursor.execute(f"""
+            SELECT *
+            FROM {PENDING_TABLE}
+            WHERE id = %s
+            FOR UPDATE
+        """, (admission_id,))
+
+        admission = cursor.fetchone()
+
+        if not admission:
+            connection.rollback()
+            return "Application not found.", 404
+
+        # Application status check
+        status = str(
+            admission.get("application_status") or ""
+        ).strip().lower()
+
+        if status != "pending":
+            connection.rollback()
+            return "This application is not pending.", 404
+
+        # Counsellor assignment check
+        assigned_id = str(
+            admission.get("last_pulled_counsellor_id") or ""
+        ).strip()
+
+        if assigned_id and assigned_id.upper() != current_id.upper():
+            connection.rollback()
+            return "This application is assigned to another counsellor.", 403
+
+        # Lock check
+        holder = str(
+            admission.get("viewing_counsellor_id") or ""
+        ).strip()
+
+        cursor.execute(f"""
+            SELECT
+                (viewing_since IS NULL OR
+                 viewing_since < DATE_SUB(NOW(), INTERVAL 3 MINUTE))
+                 AS lock_expired
+            FROM {PENDING_TABLE}
+            WHERE id = %s
+        """, (admission_id,))
+
+        lock_info = cursor.fetchone()
+        lock_expired = lock_info.get("lock_expired") if lock_info else 1
+
+        if holder and holder.upper() != current_id.upper() and not lock_expired:
+            connection.rollback()
+            return "This application is currently being viewed by another counsellor.", 409
+
+        # Assign application and create viewing lock
+        cursor.execute(f"""
+            UPDATE {PENDING_TABLE}
+            SET viewing_counsellor_id = %s,
+                viewing_since = NOW(),
+                last_pulled_counsellor_id =
+                    CASE
+                        WHEN last_pulled_counsellor_id IS NULL
+                             OR TRIM(last_pulled_counsellor_id) = ''
+                        THEN %s
+                        ELSE last_pulled_counsellor_id
+                    END,
+                last_pulled_at =
+                    CASE
+                        WHEN last_pulled_counsellor_id IS NULL
+                             OR TRIM(last_pulled_counsellor_id) = ''
+                        THEN NOW()
+                        ELSE last_pulled_at
+                    END
+            WHERE id = %s
+        """, (current_id, current_id, admission_id))
+
+        connection.commit()
+
+        # Fetch application again using case-insensitive ID matching
+        cursor.execute(f"""
+            SELECT *
+            FROM {PENDING_TABLE}
+            WHERE id = %s
+              AND LOWER(TRIM(application_status)) = 'pending'
+              AND UPPER(TRIM(last_pulled_counsellor_id)) =
+                  UPPER(TRIM(%s))
+            LIMIT 1
+        """, (admission_id, current_id))
+
+        admission = cursor.fetchone()
+
+        if not admission:
+            return "Application not found or counsellor assignment mismatch.", 404
+
+        # Calculate amount due
+        total = get_decimal(admission.get("total_fees"))
+        paid = get_decimal(admission.get("amount_paid"))
+
+        if total is not None and paid is not None:
+            admission["amount_due"] = max(
+                total - paid,
+                Decimal("0.00")
+            )
+
+        # Parse form data
+        admission["form_data"] = parse_form_data(
+            admission.get("form_data")
+        )
+
+        # Documents
+        cursor.execute("""
+            SELECT id, document_name, status, file_name,
+                   file_type, created_at
+            FROM document
+            WHERE apply_id = %s
+            ORDER BY id DESC
+        """, (admission_id,))
+
+        documents = cursor.fetchall()
+
+        document_rows, signatures = prepare_document_rows(documents)
+
+        # Hide internal metadata
+        admission.pop("last_pulled_counsellor_id", None)
+        admission.pop("last_pulled_at", None)
+        admission.pop("viewing_counsellor_id", None)
+        admission.pop("viewing_since", None)
+
+        return render_template(
+            "view.html",
+            admission=admission,
+            documents=documents,
+            document_rows=document_rows,
+            signatures=signatures,
+            is_final=False,
+            is_counsellor=True,
+            counsellor_id=current_id,
+            lock_enabled=True
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        safe_rollback(connection)
+        app.logger.exception("COUNSELLOR APPLICATION VIEW ERROR")
+        return f"Unable to open application: {str(e)}", 500
+
+    finally:
+        close_database(cursor, connection)
+
+
+@app.route("/counsellor-lock-release/<int:admission_id>", methods=["POST"])
+@counsellor_required
+def counsellor_lock_release(admission_id):
+
+    connection = cursor = None
+    try:
+        connection = get_connection()
+        cursor = connection.cursor()
+        cursor.execute(f"""
+            UPDATE {PENDING_TABLE}
+            SET viewing_counsellor_id = NULL,
+                viewing_since = NULL
+            WHERE id = %s AND viewing_counsellor_id = %s
+        """, (admission_id, session.get("counsellor_id")))
+        connection.commit()
+        return jsonify({"success": True})
+
+    except Exception:
+        safe_rollback(connection)
+        app.logger.exception("COUNSELLOR LOCK RELEASE ERROR")
+        return error_response("Unable to release application lock.", 500)
+
+    finally:
+        close_database(cursor, connection)
+
+
+# =====================================================
+# 3. DASHBOARD
+# =====================================================
+
+@app.route("/dashboard")
+def dashboard():
+
+    if session.get("counsellor_id"):
+        return redirect(url_for("counsellor_dashboard"))
+
+    connection = cursor = None
+
+    try:
+
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute(f"""
+            SELECT *
+            FROM {PENDING_TABLE}
+            WHERE application_status = 'Pending'
+            ORDER BY id DESC
+        """)
+
+        admissions = cursor.fetchall()
+
+        cursor.execute("""
+            SELECT
+                apply_id,
+                document_name,
+                status,
+                file_name,
+                file_type,
+                id AS document_id
+            FROM document
+            WHERE apply_id IS NOT NULL
+            ORDER BY id DESC
+        """)
+
+        all_documents = cursor.fetchall()
+
+        document_map = {}
+
+        for doc in all_documents:
+
+            document_map.setdefault(
+                doc["apply_id"],
+                []
+            ).append(doc)
+
+        documents_submitted = 0
+        pending_documents = 0
+
+        for admission in admissions:
+
+            docs = document_map.get(
+                admission["id"],
+                []
+            )
+
+            missing = get_application_document_status(
+                docs
+            )
+
+            admission["missing_documents"] = missing
+
+            admission["document_count"] = len({
+                d["document_name"]
+                for d in docs
+                if d["file_name"]
+                and d["status"] == "Yes"
+                and d["document_name"] in DOCUMENT_NAMES.values()
+            })
+
+            admission["uploaded_document_count"] = (
+                admission["document_count"]
+            )
+
+            admission["documents_submitted"] = not missing
+
+            if missing:
+                pending_documents += 1
+            else:
+                documents_submitted += 1
+
+            total = get_decimal(
+                admission.get("total_fees")
+            )
+
+            paid = get_decimal(
+                admission.get("amount_paid")
+            )
+
+            if total is not None and paid is not None:
+
+                admission["amount_due"] = max(
+                    total - paid,
+                    Decimal("0.00")
+                )
+
+        return render_template(
+            "dashboard.html",
+            admissions=admissions,
+            total_admissions=len(admissions),
+            documents_submitted=documents_submitted,
+            pending_documents=pending_documents
+        )
+
+    except Exception as e:
+
+        app.logger.exception(
+            "DASHBOARD LOADING ERROR"
+        )
+
+        return f"Dashboard Error: {str(e)}", 500
+
+    finally:
+
+        close_database(cursor, connection)
+
+
+# =====================================================
+# 4. VIEW PENDING APPLICATION
+# =====================================================
+
+@app.route("/admission-details/<int:admission_id>")
+def admission_details(admission_id):
+
+    if session.get("counsellor_id"):
+        return redirect(url_for("counsellor_view", admission_id=admission_id))
+
+    connection = cursor = None
+
+    try:
+
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute(f"""
+            SELECT *
+            FROM {PENDING_TABLE}
+            WHERE id = %s
+            AND application_status = 'Pending'
+        """, (admission_id,))
+
+        admission = cursor.fetchone()
+
+        if not admission:
+            abort(404)
+
+        total = get_decimal(
+            admission.get("total_fees")
+        )
+
+        paid = get_decimal(
+            admission.get("amount_paid")
+        )
+
+        if total is not None and paid is not None:
+
+            admission["amount_due"] = max(
+                total - paid,
+                Decimal("0.00")
+            )
+
+        admission["form_data"] = parse_form_data(
+            admission.get("form_data")
+        )
+
+        cursor.execute("""
+            SELECT
+                id,
+                document_name,
+                status,
+                file_name,
+                file_type,
+                created_at
+            FROM document
+            WHERE apply_id = %s
+            ORDER BY id DESC
+        """, (admission_id,))
+
+        documents = cursor.fetchall()
+
+        document_rows, signatures = prepare_document_rows(
+            documents
+        )
+
+        return render_template(
+            "view.html",
+            admission=admission,
+            documents=documents,
+            document_rows=document_rows,
+            signatures=signatures,
+            is_final=False
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        app.logger.exception(
+            "APPLICATION DETAILS ERROR"
+        )
+
+        return f"Application Details Error: {str(e)}", 500
+
+    finally:
+
+        close_database(cursor, connection)
+
+
+# =====================================================
+# 5. APPROVE APPLICATION
+# =====================================================
+
+
+@app.route(
+    "/approve-admission/<int:admission_id>",
+    methods=["POST"]
+)
+@counsellor_required
+def approve_admission(admission_id):
+
+    current_counsellor = str(
+        session.get("counsellor_id") or ""
+    ).strip()
+
+    connection = cursor = None
+
+    try:
+        # Fee values entered by counsellor.
+        total_fees = get_decimal(
+            request.form.get("total_fees")
+        )
+
+        amount_paid = get_decimal(
+            request.form.get("amount_paid")
+        )
+
+        amount_paid_date_raw = get_text(
+            request.form, "amount_paid_date"
+        )
+
+        due_date_raw = get_text(
+            request.form, "due_date"
+        )
+
+        if total_fees is None or total_fees <= 0:
+            return error_response(
+                "Please enter a valid Total Admission Fee."
+            )
+
+        if amount_paid is None:
+            amount_paid = Decimal("0.00")
+
+        if amount_paid < 0:
+            return error_response(
+                "Amount Paid cannot be negative."
+            )
+
+        if amount_paid > total_fees:
+            return error_response(
+                "Amount Paid cannot exceed Total Admission Fee."
+            )
+
+        amount_paid_date = get_date(amount_paid_date_raw)
+        due_date = get_date(due_date_raw)
+
+        if amount_paid_date_raw and amount_paid_date is None:
+            return error_response("Invalid Payment Date.")
+
+        if due_date_raw and due_date is None:
+            return error_response("Invalid Due Date.")
+
+        # Calculate due amount on server.
+        amount_due = total_fees - amount_paid
+
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        connection.start_transaction()
+
+        cursor.execute(f"""
+            SELECT *
+            FROM {PENDING_TABLE}
+            WHERE id = %s
+              AND application_status = 'Pending'
+            FOR UPDATE
+        """, (admission_id,))
+
+        application = cursor.fetchone()
+        
+        
+
+        if not application:
+            connection.rollback()
+            return error_response(
+                "Application not found or already processed.",
+                404
+            )
+
+        saved_form_data = parse_form_data(
+            application.get("form_data")
+        )
+
+        last_counsellor_id = (
+            application.get("last_pulled_counsellor_id")
+            or application.get("viewing_counsellor_id")
+            or saved_form_data.get("_last_pulled_counsellor_id")
+        )
+
+        last_counsellor_id = str(
+            last_counsellor_id or ""
+        ).strip()
+
+        if last_counsellor_id.upper() != current_counsellor.upper():
+            connection.rollback()
+            return error_response(
+                "You can approve only your own assigned student.",
+                403
+            )
+
+        last_counsellor_at = (
+            application.get("last_pulled_at")
+            or saved_form_data.get("_last_pulled_at")
+            or datetime.now()
+        )
+
+        rec_id = application["rec_id"]
+
+        # Verify required documents.
+        cursor.execute("""
+            SELECT id, document_name, status, file_name, file_type
+            FROM document
+            WHERE apply_id = %s
+        """, (admission_id,))
+
+        application_documents = cursor.fetchall()
+
+        missing_documents = validate_application_documents(
+            application_documents
+        )
+
+        if missing_documents:
+            connection.rollback()
+            return error_response(
+                "Cannot approve. Missing documents: "
+                + ", ".join(missing_documents),
+                400
+            )
+
+        # Check duplicate approved record.
+        cursor.execute(f"""
+            SELECT id
+            FROM {APPROVED_TABLE}
+            WHERE UPPER(TRIM(rec_id)) = %s
+            LIMIT 1
+        """, (normalize_rec_id(rec_id),))
+
+        if cursor.fetchone():
+            connection.rollback()
+            return error_response(
+                "This student is already admitted.",
+                409
+            )
+
+        student_id = generate_student_id(cursor)
+
+        # Update stored form data with counsellor-entered fees.
+        saved_form_data["total_fees"] = str(total_fees)
+        saved_form_data["amount_paid"] = str(amount_paid)
+        saved_form_data["amount_due"] = str(amount_due)
+        saved_form_data["amount_paid_date"] = (
+            amount_paid_date.isoformat()
+            if amount_paid_date else ""
+        )
+        saved_form_data["due_date"] = (
+            due_date.isoformat() if due_date else ""
+        )
+
+        recommendation = saved_form_data.get(
+            "recommendation", {}
+        )
+
+        if not isinstance(recommendation, dict):
+            recommendation = {}
+
+        recommendation.update({
+            "total_fees": str(total_fees),
+            "amount_paid": str(amount_paid),
+            "amount_due": str(amount_due),
+            "amount_paid_date": (
+                amount_paid_date.isoformat()
+                if amount_paid_date else ""
+            ),
+            "due_date": (
+                due_date.isoformat() if due_date else ""
+            )
+        })
+
+        saved_form_data["recommendation"] = recommendation
+
+        updated_form_data = json.dumps(
+            saved_form_data,
+            ensure_ascii=False
+        )
+
+        cursor.execute(f"""
+            INSERT INTO {APPROVED_TABLE} (
+                student_id,
+                rec_id,
+                candidate,
+                guardian,
+                department,
+                admission_type,
+                total_fees,
+                amount_paid,
+                amount_paid_date,
+                amount_due,
+                due_date,
+                admission_mode,
+                address,
+                documents_pending,
+                created_at,
+                form_data,
+                last_pulled_counsellor_id,
+                last_pulled_at
+            )
+            VALUES (
+                %s,%s,%s,%s,%s,%s,%s,%s,%s,
+                %s,%s,%s,%s,%s,%s,%s,%s,%s
+            )
+        """, (
+            student_id,
+            application["rec_id"],
+            application["candidate"],
+            application["guardian"],
+            application["department"],
+            application["admission_type"],
+            total_fees,
+            amount_paid,
+            amount_paid_date,
+            amount_due,
+            due_date,
+            application["admission_mode"],
+            application["address"],
+            application.get("documents_pending"),
+            application["created_at"],
+            updated_form_data,
+            last_counsellor_id,
+            last_counsellor_at
+        ))
+
+        new_admission_id = cursor.lastrowid
+
+        # Move uploaded documents to approved admission.
+        cursor.execute("""
+            UPDATE document
+            SET admission_id = %s,
+                apply_id = NULL
+            WHERE apply_id = %s
+        """, (new_admission_id, admission_id))
+
+        # Remove pending application.
+        cursor.execute(
+            f"DELETE FROM {PENDING_TABLE} WHERE id = %s",
+            (admission_id,)
+        )
+
+        connection.commit()
+
+        return redirect(
+            url_for(
+                "final_admission_details",
+                admission_id=new_admission_id
+            ),
+            code=303
+        )
+
+    except Exception as e:
+        safe_rollback(connection)
+        app.logger.exception("ADMISSION APPROVAL ERROR")
+        return error_response(str(e), 500)
+
+    finally:
+        close_database(cursor, connection)
+
+
+# =====================================================
+# 6. REJECT APPLICATION
+# =====================================================
+
+@app.route(
+    "/reject-admission/<int:admission_id>",
+    methods=["POST"]
+)
+def reject_admission(admission_id):
+    current_counsellor = str(session.get("counsellor_id") or "").strip()
+    if not current_counsellor:
+        abort(403)
+
+    reason = get_text(request.form, "rejection_reason")
+    if not reason:
+        return error_response("Please enter rejection reason.", 400)
+
+    connection = cursor = None
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+        connection.start_transaction()
+
+        cursor.execute(f"""
+            SELECT id, last_pulled_counsellor_id, viewing_counsellor_id,
+                   form_data
+            FROM {PENDING_TABLE}
+            WHERE id = %s AND application_status = 'Pending'
+            FOR UPDATE
+        """, (admission_id,))
+        application = cursor.fetchone()
+
+        if not application:
+            connection.rollback()
+            return error_response(
+                "Application not found or already processed.", 404
+            )
+
+        saved_form_data = parse_form_data(application.get("form_data"))
+        assigned_id = (
+            application.get("last_pulled_counsellor_id")
+            or application.get("viewing_counsellor_id")
+            or saved_form_data.get("_last_pulled_counsellor_id")
+        )
+        if str(assigned_id or "").strip().upper() != current_counsellor.upper():
+            connection.rollback()
+            return error_response(
+                "You can reject only your own assigned student.", 403
+            )
+
+        cursor.execute(f"""
+            UPDATE {PENDING_TABLE}
+            SET application_status = 'Rejected',
+                rejection_reason = %s
+            WHERE id = %s
+        """, (reason, admission_id))
+        connection.commit()
+        return redirect(url_for("counsellor_dashboard"), code=303)
+
+    except Exception as e:
+        safe_rollback(connection)
+        app.logger.exception("APPLICATION REJECTION ERROR")
+        return error_response(str(e), 500)
+    finally:
+        close_database(cursor, connection)
+
+
+# =====================================================
+# 7. FINAL ADMISSIONS
+# =====================================================
+
+@app.route("/final-admissions")
+def final_admissions():
+    is_counsellor = bool(session.get("counsellor_id"))
+    show_counsellor = not is_counsellor
+    department = get_text(request.args, "department")
+    selected_counsellor = get_text(request.args, "counsellor_id")
+
+    connection = cursor = None
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute(f"""
+            SELECT DISTINCT department
+            FROM {APPROVED_TABLE}
+            WHERE department IS NOT NULL AND TRIM(department) <> ''
+            ORDER BY department
+        """)
+        departments = [row["department"] for row in cursor.fetchall()]
+
+        if is_counsellor:
+            sql = f"""
+                SELECT a.*
+                FROM {APPROVED_TABLE} a
+                WHERE a.last_pulled_counsellor_id = %s
+            """
+            params = [session.get("counsellor_id")]
+            if department:
+                sql += " AND a.department = %s"
+                params.append(department)
+            sql += " ORDER BY a.id DESC"
+            cursor.execute(sql, tuple(params))
+            admissions = cursor.fetchall()
+            for row in admissions:
+                row.pop("last_pulled_counsellor_id", None)
+                row.pop("last_pulled_at", None)
+            counsellors = []
+            selected_counsellor = ""
+        else:
+            sql = f"""
+                SELECT a.*,
+                       COALESCE(c.name, 'Not Assigned') AS last_pulled_counsellor_name
+                FROM {APPROVED_TABLE} a
+                LEFT JOIN counsellors c
+                  ON c.counsellor_id = a.last_pulled_counsellor_id
+                WHERE 1=1
+            """
+            params = []
+            if department:
+                sql += " AND a.department = %s"
+                params.append(department)
+            if selected_counsellor:
+                sql += " AND a.last_pulled_counsellor_id = %s"
+                params.append(selected_counsellor)
+            sql += " ORDER BY a.id DESC"
+            cursor.execute(sql, tuple(params))
+            admissions = cursor.fetchall()
+
+            cursor.execute("""
+                SELECT counsellor_id, name
+                FROM counsellors
+                WHERE is_active = 1
+                ORDER BY name
+            """)
+            counsellors = cursor.fetchall()
+
+        return render_template(
+            "final_admissions.html",
+            admissions=admissions,
+            show_counsellor=show_counsellor,
+            departments=departments,
+            counsellors=counsellors,
+            department=department,
+            selected_counsellor=selected_counsellor
+        )
+
+    except Exception as e:
+        app.logger.exception("FINAL ADMISSION ERROR")
+        return f"Final Admission Error: {str(e)}", 500
+    finally:
+        close_database(cursor, connection)
+
+
+# =====================================================
+# 8. FINAL ADMISSION DETAILS
+# =====================================================
+
+@app.route(
+    "/final-admission-details/<int:admission_id>"
+)
+def final_admission_details(admission_id):
+    connection = cursor = None
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        if session.get("counsellor_id"):
+            cursor.execute(f"""
+                SELECT *
+                FROM {APPROVED_TABLE}
+                WHERE id = %s AND last_pulled_counsellor_id = %s
+            """, (admission_id, session.get("counsellor_id")))
+        else:
+            cursor.execute(f"""
+                SELECT *
+                FROM {APPROVED_TABLE}
+                WHERE id = %s
+            """, (admission_id,))
+
+        admission = cursor.fetchone()
+        if not admission:
+            abort(404)
+
+        admission["form_data"] = parse_form_data(admission.get("form_data"))
+        if session.get("counsellor_id"):
+            admission.pop("last_pulled_counsellor_id", None)
+            admission.pop("last_pulled_at", None)
+
+        cursor.execute("""
+            SELECT id, document_name, status, file_name, file_type, created_at
+            FROM document
+            WHERE admission_id = %s
+            ORDER BY id DESC
+        """, (admission_id,))
+        documents = cursor.fetchall()
+        document_rows, signatures = prepare_document_rows(documents)
+
+        return render_template(
+            "view.html",
+            admission=admission,
+            documents=documents,
+            document_rows=document_rows,
+            signatures=signatures,
+            is_final=True,
+            is_counsellor=bool(session.get("counsellor_id"))
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        app.logger.exception("FINAL ADMISSION DETAILS ERROR")
+        return f"Admission Details Error: {str(e)}", 500
+    finally:
+        close_database(cursor, connection)
+
+# =====================================================
+# STUDENT ID CARD
+# =====================================================
+
+@app.route("/student-id-card")
+def student_id_card():
+
+    # ==========================================
+    # GET STUDENT INFORMATION
+    # ==========================================
+
+    rec_id = normalize_rec_id(
+        request.args.get("rec_id", "").strip()
+    )
+
+    student_id = request.args.get(
+        "student_id", ""
+    ).strip()
+
+    if not rec_id or not student_id:
+        return (
+            "Missing Recommendation ID or Student ID.",
+            400
+        )
+
+    connection = cursor = None
+
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        # ==========================================
+        # FIND APPROVED STUDENT
+        # ==========================================
+
+        cursor.execute(f"""
+            SELECT *
+            FROM {APPROVED_TABLE}
+            WHERE UPPER(TRIM(rec_id)) = %s
+              AND TRIM(student_id) = %s
+            LIMIT 1
+        """, (
+            rec_id.upper(),
+            student_id
+        ))
+
+        student = cursor.fetchone()
+
+        if not student:
+            return "Student record not found.", 404
+
+        # ==========================================
+        # CHECK FINAL ADMISSION STATUS
+        # ==========================================
+
+        form_data = parse_form_data(
+            student.get("form_data")
+        )
+
+        final_status = str(
+            student.get("final_admission_status")
+            or form_data.get("final_admission_status")
+            or ""
+        ).strip().lower()
+
+        if str(final_status).strip().lower() != "admitted":
+            return "Final Admission is not completed.", 403
+
+        # ==========================================
+        # PREPARE ID CARD INFORMATION
+        # ==========================================
+
+        card_data = get_student_card_data(student)
+
+        # ==========================================
+        # FETCH PASSPORT PHOTO
+        # ==========================================
+
+        cursor.execute("""
+            SELECT id
+            FROM document
+            WHERE admission_id = %s
+              AND document_name = 'Passport Photo'
+              AND status = 'Yes'
+            ORDER BY id DESC
+            LIMIT 1
+        """, (
+            student["id"],
+        ))
+
+        photo = cursor.fetchone()
+
+        if photo:
+            card_data["photo_url"] = url_for(
+                "view_document",
+                document_id=photo["id"]
+            )
+
+        # ==========================================
+        # SHOW STUDENT ID CARD
+        # ==========================================
+
+        return render_template(
+            "student_id_card.html",
+            student=card_data
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception:
+
+        app.logger.exception(
+            "STUDENT ID CARD ERROR"
+        )
+
+        return (
+            "Unable to load Student ID Card.",
+            500
+        )
+
+    finally:
+        close_database(cursor, connection)
+
+# =====================================================
+# 9. OPEN DOCUMENT
+# =====================================================
+
+@app.route("/document/<int:document_id>")
+def view_document(document_id):
+
+    connection = cursor = None
+
+    try:
+
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT
+                file_name,
+                file_type,
+                file_data,
+                apply_id,
+                admission_id
+            FROM document
+            WHERE id = %s
+        """, (document_id,))
+
+        document = cursor.fetchone()
+
+        if not document or not document["file_data"]:
+            abort(404)
+
+        if session.get("counsellor_id"):
+            if document.get("apply_id"):
+                cursor.execute(f"""
+                    SELECT id
+                    FROM {PENDING_TABLE}
+                    WHERE id = %s
+                      AND viewing_counsellor_id = %s
+                      AND last_pulled_counsellor_id = %s
+                      AND application_status = 'Pending'
+                      AND viewing_since >= DATE_SUB(NOW(), INTERVAL 3 MINUTE)
+                    LIMIT 1
+                """, (
+                    document["apply_id"],
+                    session["counsellor_id"],
+                    session["counsellor_id"]
+                ))
+            elif document.get("admission_id"):
+                cursor.execute(f"""
+                    SELECT id
+                    FROM {APPROVED_TABLE}
+                    WHERE id = %s AND last_pulled_counsellor_id = %s
+                    LIMIT 1
+                """, (document["admission_id"], session["counsellor_id"]))
+            else:
+                abort(403)
+            if not cursor.fetchone():
+                abort(403)
+
+        filename = secure_filename(
+            document["file_name"] or "document"
+        )
+
+        mime_type = (
+            document["file_type"]
+            or "application/octet-stream"
+        )
+
+        return send_file(
+            BytesIO(document["file_data"]),
+            mimetype=mime_type,
+            download_name=filename,
+            as_attachment=False
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        app.logger.exception(
+            "DOCUMENT VIEW ERROR"
+        )
+
+        return f"Document Error: {str(e)}", 500
+
+    finally:
+
+        close_database(cursor, connection)
+# =====================================================
+# 9.1 DOWNLOAD DOCUMENT
+# =====================================================
+
+@app.route("/download-document/<int:document_id>")
+def download_document(document_id):
+
+    connection = cursor = None
+
+    try:
+
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT
+                file_name,
+                file_type,
+                file_data,
+                apply_id,
+                admission_id
+            FROM document
+            WHERE id = %s
+        """, (document_id,))
+
+        document = cursor.fetchone()
+
+        if not document or not document["file_data"]:
+            abort(404)
+
+        # COUNSELLOR ACCESS CHECK
+        if session.get("counsellor_id"):
+
+            if document.get("apply_id"):
+
+                cursor.execute(f"""
+                    SELECT id
+                    FROM {PENDING_TABLE}
+                    WHERE id = %s
+                      AND viewing_counsellor_id = %s
+                      AND last_pulled_counsellor_id = %s
+                      AND application_status = 'Pending'
+                      AND viewing_since >= DATE_SUB(
+                          NOW(), INTERVAL 3 MINUTE
+                      )
+                    LIMIT 1
+                """, (
+                    document["apply_id"],
+                    session["counsellor_id"],
+                    session["counsellor_id"]
+                ))
+
+            elif document.get("admission_id"):
+
+                cursor.execute(f"""
+                    SELECT id
+                    FROM {APPROVED_TABLE}
+                    WHERE id = %s
+                      AND last_pulled_counsellor_id = %s
+                    LIMIT 1
+                """, (
+                    document["admission_id"],
+                    session["counsellor_id"]
+                ))
+
+            else:
+                abort(403)
+
+            if not cursor.fetchone():
+                abort(403)
+
+        filename = secure_filename(
+            document["file_name"] or "document"
+        )
+
+        mime_type = (
+            document["file_type"]
+            or "application/octet-stream"
+        )
+
+        return send_file(
+            BytesIO(document["file_data"]),
+            mimetype=mime_type,
+            download_name=filename,
+            as_attachment=True
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception:
+
+        app.logger.exception(
+            "DOCUMENT DOWNLOAD ERROR"
+        )
+
+        return "Document Download Error", 500
+
+    finally:
+
+        close_database(cursor, connection)
+
+
+# =====================================================
+# 10. CHECK ADMISSION STATUS
+# =====================================================
+@app.route("/check-status", methods=["GET", "POST"])
+def check_admission_status():
+
+    status = None
+    rec_id = ""
+    error = ""
+    rejection_reason = ""
+    student_id = ""
+    candidate = ""
+    department = ""
+    counsellor_name = ""
+    student_id_card_url = ""
+
+    if request.method == "POST":
+
+        rec_id = normalize_rec_id(
+            get_text(request.form, "rec_id")
+        )
+
+        if not rec_id:
+            error = "Please enter your Recommendation ID."
+
+        else:
+            connection = cursor = None
+
+            try:
+                connection = get_connection()
+                cursor = connection.cursor(dictionary=True)
+
+                cursor.execute(f"""
+                    SELECT
+                        a.id,
+                        a.student_id,
+                        a.candidate,
+                        a.department,
+                        a.form_data,
+                        a.last_pulled_counsellor_id,
+                        (
+                            SELECT c.name
+                            FROM counsellors c
+                            WHERE UPPER(TRIM(c.counsellor_id)) =
+                                  UPPER(TRIM(a.last_pulled_counsellor_id))
+                            LIMIT 1
+                        ) AS counsellor_name
+                    FROM {APPROVED_TABLE} a
+                    WHERE UPPER(TRIM(a.rec_id)) = %s
+                    LIMIT 1
+                """, (rec_id,))
+
+                approved = cursor.fetchone()
+
+                if approved:
+
+                    form_data = parse_form_data(
+                        approved.get("form_data")
+                    )
+
+                    if form_data.get("final_admission_status") == "admitted":
+                        status = "admitted"
+                    else:
+                        status = "approved"
+
+                    student_id = approved.get("student_id") or ""
+                    candidate = approved.get("candidate") or ""
+                    department = approved.get("department") or ""
+                    counsellor_name = (
+                        approved.get("counsellor_name") or "Not Assigned"
+                    )
+
+                    if status == "admitted":
+                        student_id_card_url = url_for(
+                            "student_id_card",
+                            rec_id=rec_id,
+                            student_id=student_id
+                        )
+
+                else:
+
+                    cursor.execute(f"""
+                        SELECT
+                            candidate,
+                            department,
+                            application_status,
+                            rejection_reason
+                        FROM {PENDING_TABLE}
+                        WHERE UPPER(TRIM(rec_id)) = %s
+                        LIMIT 1
+                    """, (rec_id,))
+
+                    pending = cursor.fetchone()
+
+                    if pending:
+
+                        candidate = pending.get("candidate") or ""
+                        department = pending.get("department") or ""
+
+                        if str(
+                            pending.get("application_status") or ""
+                        ).lower() == "rejected":
+
+                            status = "rejected"
+                            rejection_reason = (
+                                pending.get("rejection_reason") or ""
+                            )
+                        else:
+                            status = "pending"
+
+                    else:
+                        status = "not_found"
+
+            except Exception:
+                app.logger.exception("ADMISSION STATUS CHECK ERROR")
+                error = "Unable to check status. Please try again later."
+
+            finally:
+                close_database(cursor, connection)
+
+    return render_template(
+        "check_status.html",
+        status=status,
+        candidate=candidate,
+        rec_id=rec_id,
+        error=error,
+        rejection_reason=rejection_reason,
+        student_id=student_id,
+        department=department,
+        last_pulled_counsellor_name=counsellor_name,
+        admission_url=(
+            url_for("admission", rec_id=rec_id)
+            if status == "approved" else ""
+        ),
+        student_id_card_url=student_id_card_url
+    )
+
+
+
+
+# =====================================================
+# ERROR HANDLERS
+# =====================================================
+
+@app.errorhandler(413)
+def file_too_large(error):
+
+    return jsonify({
+        "success": False,
+        "message": (
+            "Total uploaded files exceed the 50 MB limit."
+        )
+    }), 413
+
+
+@app.errorhandler(404)
+def page_not_found(error):
+
+    return "Requested page or document was not found.", 404
+
+
+# =====================================================
+#9 FEE PAYMENT - FETCH STUDENT DETAILS
+# Fetch from apply_student_details table
+# =====================================================
+
+
+@app.route("/get-fee-details", methods=["POST"])
+def get_fee_details():
+
+    data = request.get_json(silent=True) or {}
+
+    rec_id = normalize_rec_id(data.get("rec_id", ""))
+
+    if not rec_id:
+        return error_response("Please enter Recommendation ID.")
+
+    connection = cursor = None
+
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        # First search approved student.
+        cursor.execute(f"""
+            SELECT
+                id,
+                student_id,
+                rec_id,
+                candidate,
+                guardian,
+                department,
+                admission_type,
+                total_fees,
+                amount_paid,
+                amount_due,
+                amount_paid_date,
+                due_date
+            FROM {APPROVED_TABLE}
+            WHERE UPPER(TRIM(rec_id)) = %s
+            LIMIT 1
+        """, (rec_id,))
+
+        student = cursor.fetchone()
+
+        if student:
+            student["record_status"] = "Approved"
+        else:
+            # If not approved, check pending application.
+            cursor.execute(f"""
+                SELECT
+                    id,
+                    rec_id,
+                    candidate,
+                    guardian,
+                    department,
+                    admission_type
+                FROM {PENDING_TABLE}
+                WHERE UPPER(TRIM(rec_id)) = %s
+                  AND application_status = 'Pending'
+                LIMIT 1
+            """, (rec_id,))
+
+            student = cursor.fetchone()
+
+            if not student:
+                return error_response(
+                    "Student not found. Please check your Rec ID."
+                )
+
+            student["record_status"] = "Pending"
+
+        student["name"] = student.get("candidate") or ""
+
+        if student["record_status"] == "Approved":
+
+            total = get_decimal(student.get("total_fees")) or Decimal("0.00")
+            paid = get_decimal(student.get("amount_paid")) or Decimal("0.00")
+
+            student["total_fees"] = float(total)
+            student["amount_paid"] = float(paid)
+            student["amount_due"] = float(total - paid)
+
+        return jsonify({
+            "success": True,
+            "student": student
+        })
+
+    except Exception:
+        app.logger.exception("FEE DETAILS ERROR")
+        return error_response(
+            "Database error while searching student.",
+            500
+        )
+
+    finally:
+        close_database(cursor, connection)
+
+
+# =====================================================
+# ACCOUNTANT LOGIN
+# =====================================================
+
+
+@app.route("/accountant_login", methods=["GET", "POST"])
+def accountant_login():
+
+    error = ""
+
+    if request.method == "POST":
+
+        accountant_id = get_text(request.form, "accountant_id")
+        password = get_text(request.form, "password")
+
+        connection = cursor = None
+
+        try:
+            connection = get_connection()
+            cursor = connection.cursor(dictionary=True)
+
+            cursor.execute("""
+                SELECT accountant_id, name, password
+                FROM accountants
+                WHERE accountant_id = %s
+                  AND password = %s
+                  AND is_active = 1
+                LIMIT 1
+            """, (accountant_id, password))
+
+            accountant = cursor.fetchone()
+
+            if accountant:
+
+                session.clear()
+                session["accountant_id"] = accountant["accountant_id"]
+                session["accountant_name"] = accountant["name"]
+
+                return redirect(url_for("accountant_dashboard"))
+
+            error = "Invalid Accountant ID or Password."
+
+        except Exception:
+            app.logger.exception("Accountant Login Error")
+            error = "Login failed. Please try again."
+
+        finally:
+            close_database(cursor, connection)
+
+    return render_template("accountant_login.html", error=error)
+
+@app.route("/accountant_logout")
+def accountant_logout():
+
+    session.clear()
+
+    return redirect(url_for("accountant_login"))
+
+@app.route("/accountant_dashboard")
+
+@app.route("/accountant_dashboard", methods=["GET", "POST"])
+def accountant_dashboard():
+
+    if "accountant_id" not in session:
+        return redirect(url_for("accountant_login"))
+
+    connection = cursor = None
+
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        # Overall Summary
+        cursor.execute("""
+            SELECT
+                COUNT(*) AS total_students,
+                IFNULL(SUM(total_fees), 0) AS total_fees,
+                IFNULL(SUM(amount_paid), 0) AS total_paid,
+                IFNULL(SUM(amount_due), 0) AS total_due,
+                COUNT(CASE WHEN amount_paid > 0 THEN 1 END)
+                    AS students_paid
+            FROM apply_student_record
+        """)
+
+        overall = cursor.fetchone()
+
+        # Date Filter
+        from_date = request.values.get("from_date", "")
+        to_date = request.values.get("to_date", "")
+
+        date_condition = ""
+        params = []
+
+        if from_date and to_date:
+            date_condition = """
+                WHERE DATE(amount_paid_date) BETWEEN %s AND %s
+            """
+            params = [from_date, to_date]
+
+        elif from_date:
+            date_condition = """
+                WHERE DATE(amount_paid_date) >= %s
+            """
+            params = [from_date]
+
+        elif to_date:
+            date_condition = """
+                WHERE DATE(amount_paid_date) <= %s
+            """
+            params = [to_date]
+
+        # Filtered Summary
+        cursor.execute(f"""
+            SELECT
+                COALESCE(SUM(amount_paid), 0) AS filtered_total_paid,
+                COUNT(CASE WHEN amount_paid > 0 THEN 1 END)
+                    AS students_paid
+            FROM apply_student_record
+            {date_condition}
+        """, params)
+
+        filtered = cursor.fetchone()
+
+        # Date-wise Collection
+        cursor.execute(f"""
+            SELECT
+                DATE(amount_paid_date) AS payment_date,
+                SUM(amount_paid) AS total_amount_paid
+            FROM apply_student_record
+            {date_condition}
+            {"AND" if date_condition else "WHERE"}
+                amount_paid > 0
+            GROUP BY DATE(amount_paid_date)
+            ORDER BY payment_date DESC
+        """, params)
+
+        date_collections = cursor.fetchall()
+
+        # Student Payment Records
+# Student Payment Records
+        cursor.execute(f"""
+            SELECT
+                a.rec_id,
+                a.student_id,
+                a.amount_paid_date,
+                a.department,
+                a.candidate,
+                a.total_fees,
+                a.amount_paid,
+                a.amount_due,
+                a.due_date,
+                a.last_pulled_counsellor_id,
+                c.name AS counselor_name
+
+            FROM apply_student_record a
+
+            LEFT JOIN counsellors c
+                ON a.last_pulled_counsellor_id = c.counsellor_id
+
+            {date_condition.replace('amount_paid_date', 'a.amount_paid_date')}
+
+            ORDER BY a.id DESC
+        """, params)
+
+        students = cursor.fetchall()
+        # Search by Rec ID
+        search_rec_id = request.values.get("search_rec_id", "").strip()
+
+        searched_student = None
+
+        if search_rec_id:
+            cursor.execute("""
+                SELECT *
+                FROM apply_student_record
+                WHERE rec_id = %s
+                LIMIT 1
+            """, (search_rec_id,))
+
+            searched_student = cursor.fetchone()
+
+        return render_template(
+            "accountant_dashboard.html",
+
+            overall=overall,
+            filtered=filtered,
+            date_collections=date_collections,
+            students=students,
+
+            from_date=from_date,
+            to_date=to_date,
+
+            search_rec_id=search_rec_id,
+            searched_student=searched_student
+        )
+
+    except Exception:
+        app.logger.exception("Accountant Dashboard Error")
+        return "Dashboard loading failed. Check Flask console."
+
+    finally:
+        close_database(cursor, connection)
+
+@app.route("/accountant_student_details")
+def accountant_student_details():
+
+    if "accountant_id" not in session:
+        return redirect(url_for("accountant_login"))
+
+    rec_id = normalize_rec_id(
+        request.args.get("rec_id", "")
+    )
+
+    if not rec_id:
+        return "Recommendation ID is required", 400
+
+    connection = cursor = None
+
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT
+                a.*,
+                COALESCE(c.name, 'Not Assigned') AS counsellor_name
+            FROM apply_student_record a
+            LEFT JOIN counsellors c
+                ON a.last_pulled_counsellor_id = c.counsellor_id
+            WHERE UPPER(TRIM(a.rec_id)) = %s
+            LIMIT 1
+        """, (rec_id,))
+
+        student = cursor.fetchone()
+
+        return render_template(
+            "accountant_student_details.html",
+            student=student
+        )
+
+    except Exception:
+        app.logger.exception(
+            "ACCOUNTANT STUDENT DETAILS ERROR"
+        )
+        return "Unable to load student details.", 500
+
+    finally:
+        close_database(cursor, connection)
+# =====================================================
+# RUN APPLICATION
+# =====================================================
+
+if __name__ == "__main__":
+
+    app.run(
+        host="127.0.0.1",
+        port=5000,
+        debug=True
+    )
